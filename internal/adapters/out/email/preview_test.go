@@ -104,6 +104,9 @@ func TestWritePreviews(t *testing.T) {
 		{"verificar-correo", func() error {
 			return m.SendEmailVerification(ctx, "a@b.co", "Daniel", "https://tramplestore.com/verificar-email?token=abc123")
 		}},
+		{"restablecer-contrasena", func() error {
+			return m.SendPasswordReset(ctx, "a@b.co", "Daniel", "https://tramplestore.com/restablecer-contrasena?token=abc123")
+		}},
 	}
 	for _, s := range steps {
 		cur = s.name

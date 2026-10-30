@@ -163,6 +163,7 @@ func main() {
 	purchaseNotifier := appSale.NewPurchaseNotifier(userRepo, mailer).WithAdmins(userRepo)
 	verifyEmailUC := appAuth.NewVerifyEmailUseCase(userRepo, mailer, cfg.FrontendURL)
 	registerUC := appAuth.NewRegisterUseCase(userRepo, verifyEmailUC)
+	passwordResetUC := appAuth.NewPasswordResetUseCase(userRepo, mailer, cfg.FrontendURL)
 	confirmSaleUC := appSale.NewConfirmSaleUseCase(reservationRepo, saleRepo).
 		WithProducts(productReservationRepo).
 		WithNotifier(purchaseNotifier).
@@ -182,7 +183,7 @@ func main() {
 	secureCookie := cfg.Env == "production"
 	authMiddleware := httpadapter.NewAuthMiddleware([]byte(cfg.JWTSecret)).WithUserRepository(userRepo)
 	router := httpadapter.NewRouter(httpadapter.Handlers{
-		Auth:              httpadapter.NewAuthHandler(registerUC, loginUC, verifyEmailUC, secureCookie),
+		Auth:              httpadapter.NewAuthHandler(registerUC, loginUC, verifyEmailUC, passwordResetUC, secureCookie),
 		Games:             httpadapter.NewGamesHandler(gamesUC, syncExpansionsUC, deleteGameUC),
 		Catalog:           httpadapter.NewCatalogHandler(listCardsUC),
 		Pokemon:           httpadapter.NewPokemonHandler(searchUC, priceByLanguageUC, syncExpansionsUC, importCardUC, importListingUC),

@@ -91,7 +91,7 @@ func (uc *VerifyEmailUseCase) Resend(ctx context.Context, userID string) error {
 // correo ya verificado no es un error: el token se borra al usarse, así que ese
 // caso lo cubre el frontend consultando /auth/me.
 func (uc *VerifyEmailUseCase) Verify(ctx context.Context, token string) error {
-	token = strings.TrimSpace(token)
+	token = cleanToken(token)
 	if token == "" {
 		return auth.ErrInvalidVerifyToken
 	}
@@ -114,4 +114,11 @@ func newToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+// cleanToken quita todos los espacios y saltos de línea del token. Los tokens
+// son hex y nunca los llevan, pero algunos clientes de correo los meten al
+// copiar un enlace largo que se ve partido en varias líneas.
+func cleanToken(token string) string {
+	return strings.Join(strings.Fields(token), "")
 }

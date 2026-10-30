@@ -10,9 +10,13 @@ var ErrUserNotFound = errors.New("usuario no encontrado")
 var ErrIsAdmin = errors.New("no se puede modificar a un administrador")
 var ErrInvalidVerifyToken = errors.New("el enlace de verificación es inválido o ya expiró")
 var ErrUserInactive = errors.New("usuario desactivado")
+var ErrInvalidResetToken = errors.New("el enlace para restablecer la contraseña es inválido o ya expiró")
 
 // VerifyTokenTTL es lo que dura el enlace de verificación del correo.
 const VerifyTokenTTL = 24 * time.Hour
+
+// PasswordResetTTL es lo que dura el enlace para restablecer la contraseña.
+const PasswordResetTTL = time.Hour
 
 const (
 	RoleCustomer       = "customer"
@@ -68,6 +72,10 @@ type User struct {
 	EmailVerified        bool
 	EmailVerifyToken     string
 	EmailVerifyExpiresAt time.Time
+
+	// Vencimiento del enlace de restablecer contraseña vigente (cero si no hay
+	// uno pendiente). El token solo se guarda como hash y no se expone aquí.
+	PasswordResetExpiresAt time.Time
 }
 
 // IsActive indica si el usuario puede acceder. Un Status vacío (cliente sin

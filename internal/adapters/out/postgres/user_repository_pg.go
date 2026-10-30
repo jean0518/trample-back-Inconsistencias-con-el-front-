@@ -50,6 +50,7 @@ const userSelect = `
 	       u.email_verified,
 	       COALESCE(u.email_verify_token, ''),
 	       COALESCE(u.email_verify_expires_at, '0001-01-01'::timestamptz),
+	       COALESCE(u.password_reset_expires_at, '0001-01-01'::timestamptz),
 	       (
 	         CASE WHEN au.id IS NOT NULL THEN au.role ELSE u.role END
 	       ) = 'admin'
@@ -62,7 +63,7 @@ func (r *UserRepository) findOne(ctx context.Context, where string, arg any) (au
 	var u auth.User
 	err := r.db.QueryRow(ctx, userSelect+where, arg).Scan(
 		&u.ID, &u.FirstName, &u.LastName, &u.Email, &u.Password, &u.Role, &u.Permissions, &u.Status,
-		&u.EmailVerified, &u.EmailVerifyToken, &u.EmailVerifyExpiresAt, &u.IsDirectAdmin,
+		&u.EmailVerified, &u.EmailVerifyToken, &u.EmailVerifyExpiresAt, &u.PasswordResetExpiresAt, &u.IsDirectAdmin,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return auth.User{}, auth.ErrUserNotFound
@@ -94,6 +95,35 @@ func (r *UserRepository) MarkEmailVerified(ctx context.Context, id string) error
 		`UPDATE users SET email_verified = TRUE, email_verify_token = NULL, email_verify_expires_at = NULL, updated_at = now() WHERE id = $1`,
 		id)
 	return err
+}
+
+func (r *UserRepository) FindByPasswordResetToken(ctx context.Context, tokenHash string) (auth.User, error) {
+	return r.findOne(ctx, ` WHERE u.password_reset_token_hash = $1`, tokenHash)
+}
+
+func (r *UserRepository) SetPasswordResetToken(ctx context.Context, id, tokenHash string, expiresAt time.Time) error {
+	_, err := r.db.Exec(ctx,
+		`UPDATE users SET password_reset_token_hash = $1, password_reset_expires_at = $2, updated_at = now() WHERE id = $3`,
+		tokenHash, expiresAt, id)
+	return err
+}
+
+// ConsumePasswordResetToken valida y gasta el token en un solo UPDATE, así dos
+// peticiones con el mismo enlace no pueden cambiar la contraseña dos veces.
+func (r *UserRepository) ConsumePasswordResetToken(ctx context.Context, tokenHash, passwordHash string, now time.Time) error {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE users
+		 SET password_hash = $1, password_reset_token_hash = NULL, password_reset_expires_at = NULL,
+		     email_verified = TRUE, email_verify_token = NULL, email_verify_expires_at = NULL, updated_at = now()
+		 WHERE password_reset_token_hash = $2 AND password_reset_expires_at > $3`,
+		passwordHash, tokenHash, now)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return auth.ErrUserNotFound
+	}
+	return nil
 }
 
 // ListAdminEmails devuelve los correos de los usuarios con rol admin. El rol del

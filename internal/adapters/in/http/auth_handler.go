@@ -11,10 +11,11 @@ import (
 )
 
 type AuthHandler struct {
-	register     *appAuth.RegisterUseCase
-	login        *appAuth.LoginUseCase
-	verifyEmail  *appAuth.VerifyEmailUseCase
-	secureCookie bool
+	register      *appAuth.RegisterUseCase
+	login         *appAuth.LoginUseCase
+	verifyEmail   *appAuth.VerifyEmailUseCase
+	passwordReset *appAuth.PasswordResetUseCase
+	secureCookie  bool
 }
 
 type authUserResponse struct {
@@ -48,8 +49,8 @@ func newAuthUserResponse(u auth.User) authUserResponse {
 	}
 }
 
-func NewAuthHandler(register *appAuth.RegisterUseCase, login *appAuth.LoginUseCase, verifyEmail *appAuth.VerifyEmailUseCase, secureCookie bool) *AuthHandler {
-	return &AuthHandler{register: register, login: login, verifyEmail: verifyEmail, secureCookie: secureCookie}
+func NewAuthHandler(register *appAuth.RegisterUseCase, login *appAuth.LoginUseCase, verifyEmail *appAuth.VerifyEmailUseCase, passwordReset *appAuth.PasswordResetUseCase, secureCookie bool) *AuthHandler {
+	return &AuthHandler{register: register, login: login, verifyEmail: verifyEmail, passwordReset: passwordReset, secureCookie: secureCookie}
 }
 
 func (h *AuthHandler) setAuthCookie(w http.ResponseWriter, token string) {
@@ -200,6 +201,65 @@ func (h *AuthHandler) ResendVerification(w http.ResponseWriter, r *http.Request)
 		JSON(w, http.StatusAccepted, map[string]string{"message": "te enviamos un correo de verificación"})
 	case errors.Is(err, appAuth.ErrVerifyTooSoon):
 		JSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+	default:
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "error interno del servidor"})
+	}
+}
+
+// ForgotPassword manda el enlace para restablecer la contraseña. Responde lo
+// mismo exista o no la cuenta, para no revelar qué correos están registrados.
+func (h *AuthHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Email string `json:"email"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		JSON(w, http.StatusBadRequest, map[string]string{"error": "body JSON inválido"})
+		return
+	}
+	err := h.passwordReset.Request(r.Context(), body.Email)
+	switch {
+	case err == nil:
+		JSON(w, http.StatusAccepted, map[string]string{"message": "si el correo está registrado, te enviamos un enlace para restablecer tu contraseña"})
+	case errors.Is(err, appAuth.ErrInvalidEmail):
+		JSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+	default:
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "error interno del servidor"})
+	}
+}
+
+// ValidateResetToken indica si el enlace (`?token=`) sigue vigente, para mostrar
+// el formulario o el aviso de enlace vencido.
+func (h *AuthHandler) ValidateResetToken(w http.ResponseWriter, r *http.Request) {
+	err := h.passwordReset.Validate(r.Context(), r.URL.Query().Get("token"))
+	switch {
+	case err == nil:
+		JSON(w, http.StatusOK, map[string]bool{"valid": true})
+	case errors.Is(err, auth.ErrInvalidResetToken):
+		JSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "error interno del servidor"})
+	}
+}
+
+// ResetPassword cambia la contraseña con el token del enlace. No inicia sesión:
+// el frontend lleva al login con la contraseña nueva.
+func (h *AuthHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Token    string `json:"token"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		JSON(w, http.StatusBadRequest, map[string]string{"error": "body JSON inválido"})
+		return
+	}
+	err := h.passwordReset.Reset(r.Context(), body.Token, body.Password)
+	switch {
+	case err == nil:
+		JSON(w, http.StatusOK, map[string]string{"message": "contraseña actualizada"})
+	case errors.Is(err, auth.ErrInvalidResetToken):
+		JSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	case errors.Is(err, appAuth.ErrPasswordTooShort):
+		JSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 	default:
 		JSON(w, http.StatusInternalServerError, map[string]string{"error": "error interno del servidor"})
 	}

@@ -36,6 +36,19 @@ type productImageResponse struct {
 	URL      string `json:"url"`
 }
 
+type productCategoryGroupRef struct {
+	ID   int64  `json:"id"`
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+}
+
+type productCategoryResponse struct {
+	ID    int64                   `json:"id"`
+	Slug  string                  `json:"slug"`
+	Name  string                  `json:"name"`
+	Group productCategoryGroupRef `json:"group"`
+}
+
 type productResponse struct {
 	ID          int64  `json:"id"`
 	Title       string `json:"title"`
@@ -51,8 +64,11 @@ type productResponse struct {
 	Language  string                 `json:"language,omitempty"`
 	Game      string                 `json:"game,omitempty"`
 	Images    []productImageResponse `json:"images"`
-	CreatedAt time.Time              `json:"created_at"`
-	UpdatedAt time.Time              `json:"updated_at"`
+	// Categories va ordenado por grupo y valor. El público no ve las de un
+	// grupo o valor desactivado.
+	Categories []productCategoryResponse `json:"categories"`
+	CreatedAt  time.Time                 `json:"created_at"`
+	UpdatedAt  time.Time                 `json:"updated_at"`
 }
 
 func toProductResponse(p product.Product, admin bool) productResponse {
@@ -60,10 +76,21 @@ func toProductResponse(p product.Product, admin bool) productResponse {
 	for _, i := range p.Images {
 		imgs = append(imgs, productImageResponse{ID: i.ID, Position: i.Position, URL: i.URL})
 	}
+	cats := make([]productCategoryResponse, 0, len(p.Categories))
+	for _, c := range p.Categories {
+		if !admin && !c.Active {
+			continue
+		}
+		cats = append(cats, productCategoryResponse{
+			ID: c.ID, Slug: c.Slug, Name: c.Name,
+			Group: productCategoryGroupRef{ID: c.GroupID, Slug: c.GroupSlug, Name: c.GroupName},
+		})
+	}
 	resp := productResponse{
 		ID: p.ID, Title: p.Title, Description: p.Description, PriceCOP: p.PriceCOP,
 		Available: p.Available(), SoldOut: p.SoldOut(),
-		Status: p.Status, Language: p.Language, Game: p.Game, Images: imgs, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
+		Status: p.Status, Language: p.Language, Game: p.Game, Images: imgs, Categories: cats,
+		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
 	}
 	if admin {
 		resp.Stock, resp.Reserved = &p.Stock, &p.Reserved
@@ -103,7 +130,7 @@ func isProductValidation(err error) bool {
 	msg := err.Error()
 	for _, prefix := range []string{
 		"el título", "la descripción", "el precio", "el stock", "el juego", "el código de juego", "estado inválido", "selecciona",
-		"la URL de la imagen", "la imagen", "el archivo", "formato no soportado",
+		"la URL de la imagen", "la imagen", "el archivo", "formato no soportado", "la categoría", "category_ids",
 		"no se pudo identificar",
 	} {
 		if strings.HasPrefix(msg, prefix) {
@@ -134,14 +161,16 @@ func listFilterFromQuery(r *http.Request) product.ListFilter {
 		sort = ""
 	}
 	return product.ListFilter{
-		Query:    q.Get("q"),
-		Game:     strings.ToLower(strings.TrimSpace(q.Get("game"))),
-		Status:   q.Get("status"),
-		Language: q.Get("language"),
-		SoldOut:  soldOut,
-		Sort:     sort,
-		Limit:    limit,
-		Offset:   offset,
+		// cat=grupo:valor1,valor2 (repetible). El repositorio lo ignora sin game.
+		Categories: product.ParseCategoryFilter(q["cat"]),
+		Query:      q.Get("q"),
+		Game:       strings.ToLower(strings.TrimSpace(q.Get("game"))),
+		Status:     q.Get("status"),
+		Language:   q.Get("language"),
+		SoldOut:    soldOut,
+		Sort:       sort,
+		Limit:      limit,
+		Offset:     offset,
 	}
 }
 
@@ -208,6 +237,9 @@ type productBody struct {
 	Language    string   `json:"language"`
 	Game        string   `json:"game"`
 	ImageURLs   []string `json:"image_urls"`
+	// CategoryIDs reemplaza las categorías del producto. Omitido (null) = no
+	// se tocan; [] = quitarlas todas.
+	CategoryIDs *[]int64 `json:"category_ids"`
 }
 
 // Create da de alta un producto.
@@ -232,7 +264,8 @@ func (h *ProductHandler) Create(w http.ResponseWriter, r *http.Request) {
 
 	p, err := h.manage.Create(r.Context(), user.ID, appProduct.CreateInput{
 		Title: body.Title, Description: body.Description, PriceCOP: body.PriceCOP,
-		Stock: body.Stock, Status: body.Status, Language: body.Language, Game: body.Game, ImageURLs: body.ImageURLs, Uploads: uploads,
+		Stock: body.Stock, Status: body.Status, Language: body.Language, Game: body.Game, CategoryIDs: body.CategoryIDs,
+		ImageURLs: body.ImageURLs, Uploads: uploads,
 	})
 	if errors.Is(err, product.ErrImageAttachment) {
 		JSON(w, http.StatusUnprocessableEntity, map[string]any{
@@ -248,7 +281,8 @@ func (h *ProductHandler) Create(w http.ResponseWriter, r *http.Request) {
 	JSON(w, http.StatusCreated, toProductResponse(p, true))
 }
 
-// Update reemplaza título, descripción, precio y stock.
+// Update reemplaza los datos editables y, si llega category_ids, las
+// categorías.
 //
 //	@Router /admin/products/{id} [put]
 func (h *ProductHandler) Update(w http.ResponseWriter, r *http.Request) {
@@ -264,6 +298,7 @@ func (h *ProductHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := h.manage.Update(r.Context(), id, product.Input{
 		Title: body.Title, Description: body.Description, PriceCOP: body.PriceCOP, Stock: body.Stock, Language: body.Language, Game: body.Game,
+		CategoryIDs: body.CategoryIDs,
 	})
 	if err != nil {
 		writeProductError(w, err)
@@ -297,13 +332,17 @@ func (h *ProductHandler) SetStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 type bulkProductBody struct {
-	IDs    []int64 `json:"ids"`
-	Status *string `json:"status"`
-	Game   *string `json:"game"`
+	IDs               []int64 `json:"ids"`
+	Status            *string `json:"status"`
+	Game              *string `json:"game"`
+	AddCategoryIDs    []int64 `json:"add_category_ids"`
+	RemoveCategoryIDs []int64 `json:"remove_category_ids"`
 }
 
-// BulkUpdate oculta, publica o cambia el juego de varios productos a la vez.
-// Los campos omitidos no se modifican; game vacío quita la clasificación.
+// BulkUpdate oculta, publica, cambia el juego o agrega/quita categorías de
+// varios productos a la vez. Los campos omitidos no se modifican; game vacío
+// quita la clasificación. skipped lista los productos que no recibieron alguna
+// categoría por ser de otro juego.
 //
 //	@Router /admin/products/bulk [patch]
 func (h *ProductHandler) BulkUpdate(w http.ResponseWriter, r *http.Request) {
@@ -312,12 +351,19 @@ func (h *ProductHandler) BulkUpdate(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusBadRequest, "el cuerpo de la petición no es JSON válido")
 		return
 	}
-	updated, err := h.manage.BulkUpdate(r.Context(), body.IDs, body.Status, body.Game)
+	res, err := h.manage.BulkUpdate(r.Context(), product.BulkUpdate{
+		IDs: body.IDs, Status: body.Status, Game: body.Game,
+		AddCategoryIDs: body.AddCategoryIDs, RemoveCategoryIDs: body.RemoveCategoryIDs,
+	})
 	if err != nil {
 		writeProductError(w, err)
 		return
 	}
-	JSON(w, http.StatusOK, map[string]int{"updated": updated})
+	skipped := res.Skipped
+	if skipped == nil {
+		skipped = []int64{}
+	}
+	JSON(w, http.StatusOK, map[string]any{"updated": res.Updated, "skipped": skipped})
 }
 
 // Delete borra un producto sin ventas.
@@ -482,6 +528,22 @@ func decodeProductForm(w http.ResponseWriter, r *http.Request) (productBody, []c
 			return body, nil, errors.New("stock no es un número válido")
 		}
 		body.Stock = n
+	}
+	// category_ids repetido; la sola presencia del campo (aunque vacío) indica
+	// que se mandaron categorías.
+	if raw, ok := r.MultipartForm.Value["category_ids"]; ok {
+		ids := make([]int64, 0, len(raw))
+		for _, v := range raw {
+			if v = strings.TrimSpace(v); v == "" {
+				continue
+			}
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n <= 0 {
+				return body, nil, errors.New("category_ids no es una lista de ids válida")
+			}
+			ids = append(ids, n)
+		}
+		body.CategoryIDs = &ids
 	}
 	for _, u := range r.MultipartForm.Value["image_urls"] {
 		if u = strings.TrimSpace(u); u != "" {

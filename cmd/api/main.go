@@ -111,6 +111,7 @@ func main() {
 	productRepo := postgres.NewProductRepositoryPG(pool, imageStorage)
 	manageProductsUC := appProduct.NewManageUseCase(productRepo).WithGames(gameRepo)
 	queryProductsUC := appProduct.NewQueryUseCase(productRepo)
+	categoriesUC := appProduct.NewCategoriesUseCase(postgres.NewCategoryRepositoryPG(pool), gameRepo)
 	productReservationRepo := postgres.NewProductReservationRepositoryPG(pool)
 	productCartUC := appProduct.NewCartUseCase(productReservationRepo)
 	priceRefresherUC := appCatalog.NewPriceRefresher(searchUC, cardRepo, log)
@@ -202,6 +203,7 @@ func main() {
 		CardImages:        httpadapter.NewCardImageHandler(cardImageRepo),
 		Products:          httpadapter.NewProductHandler(manageProductsUC, queryProductsUC, productRepo),
 		ProductCart:       httpadapter.NewProductCartHandler(productCartUC),
+		Categories:        httpadapter.NewCategoryHandler(categoriesUC),
 		AuthMiddleware:    authMiddleware,
 		AllowedOrigins:    cfg.AllowedOrigins,
 	})

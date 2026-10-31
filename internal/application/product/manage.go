@@ -60,6 +60,8 @@ type CreateInput struct {
 	Status   string
 	Language string
 	Game     string
+	// CategoryIDs son las categorías del juego; nil = ninguna.
+	CategoryIDs *[]int64
 	// ImageURLs y Uploads se mezclan: en total no pueden pasar de MaxImages. Se
 	// adjuntan en este orden, URLs primero; la primera queda como principal.
 	ImageURLs []string
@@ -85,6 +87,7 @@ func (uc *ManageUseCase) Create(ctx context.Context, adminID string, in CreateIn
 		Stock:       in.Stock,
 		Language:    in.Language,
 		Game:        in.Game,
+		CategoryIDs: in.CategoryIDs,
 	}.Validate()
 	if err != nil {
 		return product.Product{}, err
@@ -136,7 +139,8 @@ func (uc *ManageUseCase) withImages(ctx context.Context, p product.Product) prod
 	return p
 }
 
-// Update reemplaza título, descripción, precio y stock.
+// Update reemplaza los datos editables. Con CategoryIDs nil las categorías no
+// se tocan, salvo las que dejen de ser del juego.
 func (uc *ManageUseCase) Update(ctx context.Context, id int64, in product.Input) (product.Product, error) {
 	valid, err := in.Validate()
 	if err != nil {
@@ -148,31 +152,38 @@ func (uc *ManageUseCase) Update(ctx context.Context, id int64, in product.Input)
 	return uc.repo.Update(ctx, id, valid)
 }
 
-// BulkUpdate aplica estado y/o juego a los productos seleccionados. Un puntero
-// nil deja ese campo intacto; game vacío quita la clasificación.
-func (uc *ManageUseCase) BulkUpdate(ctx context.Context, ids []int64, status, game *string) (int, error) {
-	if len(ids) == 0 {
-		return 0, errors.New("selecciona al menos un producto")
+// BulkUpdate aplica estado, juego y/o categorías a los productos
+// seleccionados. Un puntero nil o una lista vacía deja ese campo intacto; game
+// vacío quita la clasificación.
+func (uc *ManageUseCase) BulkUpdate(ctx context.Context, in product.BulkUpdate) (product.BulkResult, error) {
+	in.IDs = product.DedupeIDs(in.IDs)
+	if len(in.IDs) == 0 {
+		return product.BulkResult{}, errors.New("selecciona al menos un producto")
 	}
-	if len(ids) > 200 {
-		return 0, errors.New("selecciona máximo 200 productos a la vez")
+	if len(in.IDs) > 200 {
+		return product.BulkResult{}, errors.New("selecciona máximo 200 productos a la vez")
 	}
-	if status != nil {
-		if !product.ValidStatus(*status) {
-			return 0, fmt.Errorf("estado inválido: usa %q o %q", product.StatusActive, product.StatusHidden)
+	if in.Status != nil {
+		if !product.ValidStatus(*in.Status) {
+			return product.BulkResult{}, fmt.Errorf("estado inválido: usa %q o %q", product.StatusActive, product.StatusHidden)
 		}
 	}
-	if game != nil {
-		normalized := product.NormalizeGameCode(*game)
+	if in.Game != nil {
+		normalized := product.NormalizeGameCode(*in.Game)
 		if !product.ValidGame(normalized) {
-			return 0, fmt.Errorf("el código de juego no es válido")
+			return product.BulkResult{}, fmt.Errorf("el código de juego no es válido")
 		}
 		if err := uc.validateGame(ctx, normalized); err != nil {
-			return 0, err
+			return product.BulkResult{}, err
 		}
-		game = &normalized
+		in.Game = &normalized
 	}
-	return uc.repo.BulkUpdate(ctx, ids, status, game)
+	in.AddCategoryIDs = product.DedupeIDs(in.AddCategoryIDs)
+	in.RemoveCategoryIDs = product.DedupeIDs(in.RemoveCategoryIDs)
+	if len(in.AddCategoryIDs) > product.MaxCategoriesPerProduct || len(in.RemoveCategoryIDs) > product.MaxCategoriesPerProduct {
+		return product.BulkResult{}, fmt.Errorf("la categoría: envía máximo %d categorías a la vez", product.MaxCategoriesPerProduct)
+	}
+	return uc.repo.BulkUpdate(ctx, in)
 }
 
 // SetStatus oculta o publica el producto.

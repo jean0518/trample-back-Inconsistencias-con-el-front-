@@ -45,16 +45,26 @@ func scanProduct(row pgx.Row) (product.Product, error) {
 	return p, err
 }
 
-// Create inserta el producto.
+// Create inserta el producto con sus categorías en una sola transacción: una
+// categoría inválida no deja el producto creado a medias.
 func (r *ProductRepositoryPG) Create(ctx context.Context, createdBy string, in product.Input, status string) (product.Product, error) {
 	var id int64
-	err := r.db.QueryRow(ctx, `
-		INSERT INTO products (title, description, price_cop, stock, status, language, game, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, '')::uuid)
-		RETURNING id`,
-		in.Title, in.Description, in.PriceCOP, in.Stock, status, in.Language, in.Game, createdBy).Scan(&id)
+	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO products (title, description, price_cop, stock, status, language, game, created_by)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, '')::uuid)
+			RETURNING id`,
+			in.Title, in.Description, in.PriceCOP, in.Stock, status, in.Language, in.Game, createdBy).Scan(&id)
+		if err != nil {
+			return fmt.Errorf("crear producto: %w", err)
+		}
+		if in.CategoryIDs != nil {
+			return replaceProductCategoriesTx(ctx, tx, id, in.Game, *in.CategoryIDs)
+		}
+		return nil
+	})
 	if err != nil {
-		return product.Product{}, fmt.Errorf("crear producto: %w", err)
+		return product.Product{}, err
 	}
 	return r.GetByID(ctx, id)
 }
@@ -78,6 +88,14 @@ func (r *ProductRepositoryPG) Update(ctx context.Context, id int64, in product.I
 			id, in.Title, in.Description, in.PriceCOP, in.Stock, in.Language, in.Game); err != nil {
 			return fmt.Errorf("actualizar producto: %w", err)
 		}
+		// Sin category_ids solo se quitan las que dejaron de ser del juego.
+		if in.CategoryIDs != nil {
+			if err := replaceProductCategoriesTx(ctx, tx, id, in.Game, *in.CategoryIDs); err != nil {
+				return err
+			}
+		} else if err := pruneForeignCategoriesTx(ctx, tx, []int64{id}); err != nil {
+			return err
+		}
 		if in.PriceCOP != oldPrice {
 			return closeCheckoutsOfProductTx(ctx, tx, id)
 		}
@@ -89,11 +107,13 @@ func (r *ProductRepositoryPG) Update(ctx context.Context, id int64, in product.I
 	return r.GetByID(ctx, id)
 }
 
-// BulkUpdate aplica estado y/o juego a varios productos en una sola
+// BulkUpdate aplica estado, juego y/o categorías a varios productos en una sola
 // transacción. Los punteros distinguen "no cambiar" (nil) de un valor nuevo.
-// Ocultar cierra los pagos abiertos que contenían esos productos.
-func (r *ProductRepositoryPG) BulkUpdate(ctx context.Context, ids []int64, status, game *string) (int, error) {
-	var updated int
+// Ocultar cierra los pagos abiertos que contenían esos productos; cambiar el
+// juego les quita las categorías del juego anterior.
+func (r *ProductRepositoryPG) BulkUpdate(ctx context.Context, in product.BulkUpdate) (product.BulkResult, error) {
+	res := product.BulkResult{Skipped: []int64{}}
+	ids, status, game := in.IDs, in.Status, in.Game
 	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		sets := make([]string, 0, 3)
 		args := []any{ids}
@@ -105,18 +125,30 @@ func (r *ProductRepositoryPG) BulkUpdate(ctx context.Context, ids []int64, statu
 			args = append(args, *game)
 			sets = append(sets, fmt.Sprintf("game = $%d", len(args)))
 		}
-		if len(sets) == 0 {
-			return nil
+		if len(sets) > 0 {
+			sets = append(sets, "updated_at = now()")
+			tag, err := tx.Exec(ctx,
+				`UPDATE products SET `+strings.Join(sets, ", ")+` WHERE id = ANY($1)`,
+				args...,
+			)
+			if err != nil {
+				return fmt.Errorf("actualizar productos en bloque: %w", err)
+			}
+			res.Updated = int(tag.RowsAffected())
 		}
-		sets = append(sets, "updated_at = now()")
-		tag, err := tx.Exec(ctx,
-			`UPDATE products SET `+strings.Join(sets, ", ")+` WHERE id = ANY($1)`,
-			args...,
-		)
-		if err != nil {
-			return fmt.Errorf("actualizar productos en bloque: %w", err)
+		if game != nil {
+			if err := pruneForeignCategoriesTx(ctx, tx, ids); err != nil {
+				return err
+			}
 		}
-		updated = int(tag.RowsAffected())
+		if len(in.AddCategoryIDs) > 0 || len(in.RemoveCategoryIDs) > 0 {
+			touched, skipped, err := bulkCategoriesTx(ctx, tx, ids, in.AddCategoryIDs, in.RemoveCategoryIDs)
+			if err != nil {
+				return err
+			}
+			res.Skipped = skipped
+			res.Updated = max(res.Updated, touched)
+		}
 		if status == nil || *status == product.StatusActive {
 			return nil
 		}
@@ -128,9 +160,9 @@ func (r *ProductRepositoryPG) BulkUpdate(ctx context.Context, ids []int64, statu
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return product.BulkResult{}, err
 	}
-	return updated, nil
+	return res, nil
 }
 
 // SetStatus oculta o publica el producto. Ocultarlo cierra los pagos abiertos
@@ -208,6 +240,11 @@ func (r *ProductRepositoryPG) GetByID(ctx context.Context, id int64) (product.Pr
 		return product.Product{}, err
 	}
 	p.Images = images[id]
+	categories, err := r.categoriesFor(ctx, []int64{id})
+	if err != nil {
+		return product.Product{}, err
+	}
+	p.Categories = categories[id]
 	return p, nil
 }
 
@@ -235,6 +272,18 @@ func (r *ProductRepositoryPG) List(ctx context.Context, f product.ListFilter) ([
 	if f.Language != "" {
 		args = append(args, f.Language)
 		where = append(where, fmt.Sprintf("p.language = $%d", len(args)))
+	}
+	if f.Game != "" && len(f.Categories) > 0 {
+		// OR dentro de cada grupo (cualquiera de sus ids), AND entre grupos.
+		sets, err := r.categoryFilterSets(ctx, f.Game, f.Categories, f.IncludeHidden)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, set := range sets {
+			args = append(args, set)
+			where = append(where, fmt.Sprintf(
+				"EXISTS (SELECT 1 FROM product_categories pc WHERE pc.product_id = p.id AND pc.category_id = ANY($%d))", len(args)))
+		}
 	}
 	if f.SoldOut != nil {
 		const reserved = `COALESCE((SELECT sum(pr.quantity) FROM product_reservations pr
@@ -289,8 +338,13 @@ func (r *ProductRepositoryPG) List(ctx context.Context, f product.ListFilter) ([
 	if err != nil {
 		return nil, 0, err
 	}
+	categories, err := r.categoriesFor(ctx, ids)
+	if err != nil {
+		return nil, 0, err
+	}
 	for i := range items {
 		items[i].Images = images[items[i].ID]
+		items[i].Categories = categories[items[i].ID]
 	}
 	return items, total, nil
 }

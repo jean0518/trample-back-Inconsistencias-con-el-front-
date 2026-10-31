@@ -15,9 +15,10 @@ type ProductRepository interface {
 	Update(ctx context.Context, id int64, in product.Input) (product.Product, error)
 	// SetStatus oculta o publica el producto.
 	SetStatus(ctx context.Context, id int64, status string) (product.Product, error)
-	// BulkUpdate aplica estado y/o juego a varios productos. Nil = no cambiar.
-	// Devuelve cuántos productos se actualizaron.
-	BulkUpdate(ctx context.Context, ids []int64, status, game *string) (int, error)
+	// BulkUpdate aplica estado, juego y/o categorías a varios productos. Nil o
+	// vacío = no cambiar. Las categorías que no son del juego de un producto se
+	// omiten para ese producto y su id se devuelve en Skipped.
+	BulkUpdate(ctx context.Context, in product.BulkUpdate) (product.BulkResult, error)
 	// Delete borra el producto y sus fotos. Devuelve product.ErrHasSales si ya
 	// se vendió: el historial de ventas no se toca nunca.
 	Delete(ctx context.Context, id int64) error

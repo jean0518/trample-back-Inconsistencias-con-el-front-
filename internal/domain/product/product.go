@@ -100,10 +100,12 @@ type Product struct {
 	Language string
 	// Game clasifica el producto por juego (magic, pokemon, riftbound). Vacío
 	// significa sin especificar.
-	Game      string
-	Images    []Image
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	Game   string
+	Images []Image
+	// Categories son las categorías del juego asignadas, ordenadas por grupo.
+	Categories []ProductCategory
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
 }
 
 // Available devuelve las unidades que un cliente puede reservar ahora mismo.
@@ -128,6 +130,9 @@ type Input struct {
 	Stock       int
 	Language    string
 	Game        string
+	// CategoryIDs reemplaza el conjunto completo de categorías. nil = no se
+	// tocan (en la edición solo se quitan las que dejen de ser del juego).
+	CategoryIDs *[]int64
 }
 
 // Validate normaliza (recorta espacios) y valida el producto.
@@ -161,7 +166,31 @@ func (in Input) Validate() (Input, error) {
 	if in.Stock > MaxStock {
 		return in, fmt.Errorf("el stock supera el máximo de %d unidades", MaxStock)
 	}
+	if in.CategoryIDs != nil {
+		ids := DedupeIDs(*in.CategoryIDs)
+		if len(ids) > 0 && in.Game == "" {
+			return in, errors.New("la categoría requiere un juego: un producto sin juego no puede tener categorías")
+		}
+		in.CategoryIDs = &ids
+	}
 	return in, nil
+}
+
+// BulkUpdate son los cambios en bloque del panel. Los punteros nil y las
+// listas vacías dejan ese campo intacto.
+type BulkUpdate struct {
+	IDs               []int64
+	Status            *string
+	Game              *string
+	AddCategoryIDs    []int64
+	RemoveCategoryIDs []int64
+}
+
+// BulkResult cuenta los productos actualizados. Skipped son los que no
+// recibieron alguna categoría por ser de otro juego.
+type BulkResult struct {
+	Updated int
+	Skipped []int64
 }
 
 // ValidStatus indica si el estado es uno de los dos admitidos.
@@ -195,9 +224,13 @@ type ListFilter struct {
 	SoldOut *bool
 	// Sort ordena el listado: relevance (por defecto), price-asc, price-desc,
 	// name o newest.
-	Sort   string
-	Limit  int
-	Offset int
+	Sort string
+	// Categories filtra por slug de grupo → slugs de valores (OR dentro del
+	// grupo, AND entre grupos). Solo aplica con Game, porque los slugs son por
+	// juego; los grupos o valores desconocidos se ignoran.
+	Categories map[string][]string
+	Limit      int
+	Offset     int
 }
 
 const (

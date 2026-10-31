@@ -29,6 +29,7 @@ type Handlers struct {
 	Inventory         *InventoryHandler
 	CardImages        *CardImageHandler
 	Products          *ProductHandler
+	Categories        *CategoryHandler
 	ProductCart       *ProductCartHandler
 	AuthMiddleware    *AuthMiddleware
 	AllowedOrigins    []string
@@ -90,6 +91,8 @@ func NewRouter(h Handlers) http.Handler {
 	r.Post("/webhooks/bold", h.Payments.HandleBold)
 
 	r.Get("/games", h.Games.List)
+	// Categorías activas del juego para los filtros de /productos.
+	r.Get("/games/{code}/categories", h.Categories.ListPublic)
 	r.Get("/expansions", h.Games.ListExpansions)
 
 	// Frontales de las cartas que el staff subió como archivo. Es público por la
@@ -309,6 +312,23 @@ func NewRouter(h Handlers) http.Handler {
 		r.Delete("/{id}", h.Products.Delete)
 		r.Post("/{id}/images", h.Products.AddImage)
 		r.Delete("/{id}/images/{imageId}", h.Products.RemoveImage)
+	})
+
+	// Admin — categorías personalizadas por juego de los productos. Solo el rol
+	// admin, igual que los productos. Van en el router raíz y no dentro de
+	// /admin porque allí /games/{id} usa el id numérico y aquí es el código.
+	r.Group(func(r chi.Router) {
+		r.Use(h.AuthMiddleware.RequireAuth)
+		r.Use(h.AuthMiddleware.RequireRole(auth.RoleAdmin))
+		r.Get("/admin/games/{code}/categories", h.Categories.ListAdmin)
+		r.Post("/admin/games/{code}/category-groups", h.Categories.CreateGroup)
+		r.Patch("/admin/category-groups/reorder", h.Categories.ReorderGroups)
+		r.Put("/admin/category-groups/{id}", h.Categories.UpdateGroup)
+		r.Delete("/admin/category-groups/{id}", h.Categories.DeleteGroup)
+		r.Post("/admin/category-groups/{id}/categories", h.Categories.CreateCategory)
+		r.Patch("/admin/category-groups/{id}/categories/reorder", h.Categories.ReorderCategories)
+		r.Put("/admin/categories/{id}", h.Categories.UpdateCategory)
+		r.Delete("/admin/categories/{id}", h.Categories.DeleteCategory)
 	})
 
 	// Admin — gestión de usuarios colaborador/sup_colaborador

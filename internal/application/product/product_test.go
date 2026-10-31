@@ -46,9 +46,10 @@ func (f *fakeRepo) SetStatus(_ context.Context, id int64, status string) (produc
 	p.Status = status
 	return *p, nil
 }
-func (f *fakeRepo) BulkUpdate(_ context.Context, ids []int64, status, game *string) (int, error) {
+func (f *fakeRepo) BulkUpdate(_ context.Context, in product.BulkUpdate) (product.BulkResult, error) {
+	status, game := in.Status, in.Game
 	updated := 0
-	for _, id := range ids {
+	for _, id := range in.IDs {
 		p, ok := f.products[id]
 		if !ok {
 			continue
@@ -61,7 +62,7 @@ func (f *fakeRepo) BulkUpdate(_ context.Context, ids []int64, status, game *stri
 		}
 		updated++
 	}
-	return updated, nil
+	return product.BulkResult{Updated: updated}, nil
 }
 func (f *fakeRepo) Delete(_ context.Context, id int64) error {
 	if f.sold[id] {
@@ -254,9 +255,9 @@ func TestBulkUpdateStatusAndGame(t *testing.T) {
 	b, _ := uc.Create(ctx, "admin-1", validCreate())
 
 	status, game := product.StatusHidden, product.GamePokemon
-	updated, err := uc.BulkUpdate(ctx, []int64{a.ID, b.ID}, &status, &game)
-	if err != nil || updated != 2 {
-		t.Fatalf("bulk: %d %v", updated, err)
+	res, err := uc.BulkUpdate(ctx, product.BulkUpdate{IDs: []int64{a.ID, b.ID, a.ID}, Status: &status, Game: &game})
+	if err != nil || res.Updated != 2 {
+		t.Fatalf("bulk: %d %v", res.Updated, err)
 	}
 	for _, id := range []int64{a.ID, b.ID} {
 		p, _ := repo.GetByID(ctx, id)
@@ -265,11 +266,11 @@ func TestBulkUpdateStatusAndGame(t *testing.T) {
 		}
 	}
 
-	if _, err := uc.BulkUpdate(ctx, nil, nil, nil); err == nil {
+	if _, err := uc.BulkUpdate(ctx, product.BulkUpdate{}); err == nil {
 		t.Error("sin ids debía fallar")
 	}
 	bad := "otro juego"
-	if _, err := uc.BulkUpdate(ctx, []int64{a.ID}, nil, &bad); err == nil {
+	if _, err := uc.BulkUpdate(ctx, product.BulkUpdate{IDs: []int64{a.ID}, Game: &bad}); err == nil {
 		t.Error("juego inválido debía fallar")
 	}
 }

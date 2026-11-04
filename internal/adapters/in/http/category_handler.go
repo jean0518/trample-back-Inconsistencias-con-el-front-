@@ -32,12 +32,14 @@ type categoryResponse struct {
 }
 
 type categoryGroupResponse struct {
-	ID         int64              `json:"id"`
-	Slug       string             `json:"slug"`
-	Name       string             `json:"name"`
-	Multi      bool               `json:"multi"`
-	Position   int                `json:"position"`
-	Active     *bool              `json:"active,omitempty"`
+	ID       int64  `json:"id"`
+	Slug     string `json:"slug"`
+	Name     string `json:"name"`
+	Multi    bool   `json:"multi"`
+	Position int    `json:"position"`
+	Active   *bool  `json:"active,omitempty"`
+	// Section va siempre, sin omitempty: el front distingue "sin sección" por "".
+	Section    string             `json:"section"`
 	Categories []categoryResponse `json:"categories"`
 }
 
@@ -59,7 +61,7 @@ func toCategoryGroupResponse(g product.CategoryGroup, admin bool) categoryGroupR
 	for _, c := range g.Categories {
 		cats = append(cats, toCategoryResponse(c, admin))
 	}
-	resp := categoryGroupResponse{ID: g.ID, Slug: g.Slug, Name: g.Name, Multi: g.Multi, Position: g.Position, Categories: cats}
+	resp := categoryGroupResponse{ID: g.ID, Slug: g.Slug, Name: g.Name, Multi: g.Multi, Position: g.Position, Section: g.Section, Categories: cats}
 	if admin {
 		resp.Active = &g.Active
 	}
@@ -85,7 +87,7 @@ func writeCategoryError(w http.ResponseWriter, err error) {
 
 func isCategoryValidation(err error) bool {
 	msg := err.Error()
-	for _, prefix := range []string{"el nombre", "el slug", "la posición", "el orden"} {
+	for _, prefix := range []string{"el nombre", "el slug", "la sección", "la posición", "el orden"} {
 		if strings.HasPrefix(msg, prefix) {
 			return true
 		}
@@ -118,15 +120,16 @@ func (h *CategoryHandler) ListPublic(w http.ResponseWriter, r *http.Request) { h
 func (h *CategoryHandler) ListAdmin(w http.ResponseWriter, r *http.Request) { h.list(w, r, true) }
 
 type groupBody struct {
-	Name     string `json:"name"`
-	Slug     string `json:"slug"`
-	Multi    *bool  `json:"multi"`
-	Position *int   `json:"position"`
-	Active   *bool  `json:"active"`
+	Name     string  `json:"name"`
+	Slug     string  `json:"slug"`
+	Multi    *bool   `json:"multi"`
+	Position *int    `json:"position"`
+	Active   *bool   `json:"active"`
+	Section  *string `json:"section"`
 }
 
 func (b groupBody) input() product.GroupInput {
-	return product.GroupInput{Name: b.Name, Slug: b.Slug, Multi: b.Multi, Position: b.Position, Active: b.Active}
+	return product.GroupInput{Name: b.Name, Slug: b.Slug, Multi: b.Multi, Position: b.Position, Active: b.Active, Section: b.Section}
 }
 
 type categoryBody struct {

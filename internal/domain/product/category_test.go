@@ -132,3 +132,32 @@ func TestInputValidateDedupesCategoriesAndRequiresGame(t *testing.T) {
 		t.Errorf("lista vacía sin juego es válida (quita todas): %v", err)
 	}
 }
+
+func TestGroupSection(t *testing.T) {
+	long := strings.Repeat("x", MaxCategorySectionLength+1)
+	if _, err := (GroupInput{Name: "Delta Reign", Section: &long}).ValidateNew(); err == nil {
+		t.Error("sección de 61 caracteres debía fallar")
+	}
+	padded := "  Expansiones  "
+	g, err := GroupInput{Name: "Delta Reign", Section: &padded}.ValidateNew()
+	if err != nil || g.Section == nil || *g.Section != "Expansiones" {
+		t.Fatalf("alta con espacios: %v %v", g.Section, err)
+	}
+	if g, _ := (GroupInput{Name: "Delta Reign"}).ValidateNew(); g.Section != nil {
+		t.Error("sin sección debe quedar nil")
+	}
+
+	current := CategoryGroup{Name: "Delta Reign", Slug: "delta-reign", Section: "Expansiones"}
+	kept, err := GroupInput{Name: "Otro"}.ApplyTo(current)
+	if err != nil || kept.Section != "Expansiones" {
+		t.Fatalf("nil debía conservar la sección: %q %v", kept.Section, err)
+	}
+	empty := ""
+	cleared, err := GroupInput{Section: &empty}.ApplyTo(current)
+	if err != nil || cleared.Section != "" {
+		t.Fatalf("\"\" debía quitar la sección: %q %v", cleared.Section, err)
+	}
+	if _, err := (GroupInput{Section: &long}).ApplyTo(current); err == nil {
+		t.Error("sección larga en la edición debía fallar")
+	}
+}

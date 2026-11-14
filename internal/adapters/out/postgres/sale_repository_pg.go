@@ -473,10 +473,34 @@ func (r *SaleRepository) ApprovePayment(ctx context.Context, reference, paymentI
 		return r.FindByID(ctx, c.SaleID)
 	}
 
-	// Confirmar las reservas que sostenían el pago. Si alguna ya no estaba
-	// activa (el checkout expiró y el stock se liberó antes de que llegara el
-	// dinero) el pedido se crea igual, pero marcado para revisión manual: el
-	// cliente pagó y hay que resolverlo a mano.
+	// RN-CAR-03: el carrito no apartó stock, así que hay que comprobarlo justo
+	// antes de crear la venta. Los locks se mantienen hasta el commit, de modo
+	// que ninguna otra venta puede llevarse las unidades entre la comprobación
+	// y el descuento. Si falta stock no se crea pedido y el checkout queda
+	// rechazado.
+	short, err := lockStockTx(ctx, tx, c.Items)
+	if err != nil {
+		return sale.Sale{}, err
+	}
+	productShort, err := lockProductStockTx(ctx, tx, c.ProductItems)
+	if err != nil {
+		return sale.Sale{}, err
+	}
+	if short || productShort {
+		if _, err := tx.Exec(ctx, `
+			UPDATE payment_checkouts SET status = $2 WHERE reference = $1
+		`, reference, sale.CheckoutFailed); err != nil {
+			return sale.Sale{}, fmt.Errorf("rechazar checkout sin stock: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return sale.Sale{}, err
+		}
+		return sale.Sale{}, sale.ErrInsufficientStock
+	}
+
+	// Confirmar las líneas del carrito que sostenían el pago. Si alguna se
+	// quitó mientras el cliente pagaba, el pedido se crea igual y se marca para
+	// revisión manual: el dinero ya entró y hay que resolverlo a mano.
 	review, err := confirmReservationsTx(ctx, tx, c.ReservationIDs)
 	if err != nil {
 		return sale.Sale{}, err
@@ -517,7 +541,7 @@ func (r *SaleRepository) ApprovePayment(ctx context.Context, reference, paymentI
 
 		ProductItems:          c.ProductItems,
 		ProductReservationIDs: c.ProductReservationIDs,
-	}, false)
+	}, true)
 	if err != nil {
 		return sale.Sale{}, err
 	}
@@ -537,8 +561,9 @@ func (r *SaleRepository) ApprovePayment(ctx context.Context, reference, paymentI
 	return created, nil
 }
 
-// RejectPayment marca el checkout como fallido y libera sus reservas. No crea
-// ninguna venta: un pago rechazado nunca fue un pedido. Es idempotente.
+// RejectPayment marca el checkout como fallido. No crea ninguna venta: un pago
+// rechazado nunca fue un pedido. El carrito se conserva intacto porque no tenía
+// stock apartado. Es idempotente.
 func (r *SaleRepository) RejectPayment(ctx context.Context, reference string) (sale.CheckoutIntent, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -547,14 +572,12 @@ func (r *SaleRepository) RejectPayment(ctx context.Context, reference string) (s
 	defer tx.Rollback(ctx)
 
 	var (
-		c                     sale.CheckoutIntent
-		reservationIDs        []int64
-		productReservationIDs []int64
-		status                string
+		c      sale.CheckoutIntent
+		status string
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT reference, reservation_ids, product_reservation_ids, status FROM payment_checkouts WHERE reference = $1 FOR UPDATE
-	`, reference).Scan(&c.Reference, &reservationIDs, &productReservationIDs, &status)
+		SELECT reference, status FROM payment_checkouts WHERE reference = $1 FOR UPDATE
+	`, reference).Scan(&c.Reference, &status)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return sale.CheckoutIntent{}, sale.ErrPaymentNotFound
@@ -563,12 +586,6 @@ func (r *SaleRepository) RejectPayment(ctx context.Context, reference string) (s
 	}
 
 	if status == sale.CheckoutOpen {
-		if err := releaseReservationsTx(ctx, tx, reservationIDs, reservation.ReturnPaymentFailed); err != nil {
-			return sale.CheckoutIntent{}, err
-		}
-		if err := releaseProductReservationsTx(ctx, tx, productReservationIDs, reservation.ReturnPaymentFailed); err != nil {
-			return sale.CheckoutIntent{}, err
-		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE payment_checkouts SET status = $2 WHERE reference = $1
 		`, reference, sale.CheckoutFailed); err != nil {
@@ -603,7 +620,7 @@ func (r *SaleRepository) CloseOpenCheckouts(ctx context.Context, userID string) 
 }
 
 // ExpireCheckouts cierra los checkouts que el cliente no pagó dentro de la
-// ventana de retención, libera el stock que retenían y los devuelve.
+// ventana de pago. El carrito no se toca: sus líneas no vencen.
 func (r *SaleRepository) ExpireCheckouts(ctx context.Context, grace time.Duration) ([]sale.CheckoutIntent, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -633,12 +650,6 @@ func (r *SaleRepository) ExpireCheckouts(ctx context.Context, grace time.Duratio
 	}
 
 	for i, c := range list {
-		if err := releaseReservationsTx(ctx, tx, c.ReservationIDs, reservation.ReturnExpired); err != nil {
-			return nil, err
-		}
-		if err := releaseProductReservationsTx(ctx, tx, c.ProductReservationIDs, reservation.ReturnExpired); err != nil {
-			return nil, err
-		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE payment_checkouts SET status = $2 WHERE reference = $1
 		`, c.Reference, sale.CheckoutExpired); err != nil {
@@ -726,58 +737,37 @@ func (r *SaleRepository) ListUnsettledCheckouts(ctx context.Context, limit int) 
 	return refs, rows.Err()
 }
 
-// reserveToLogSQL marca las reservas con un estado terminal y deja el registro
-// en el historial de reservas, en una sola sentencia (CTE).
-const reserveToLogSQL = `
-	WITH updated AS (
-		UPDATE cart_reservations SET status = $2
-		WHERE id = ANY($1) AND status = 'active'
-		RETURNING id, listing_id, quantity, user_id
-	)
-	INSERT INTO cart_reservation_logs
-		(reservation_id, user_id, customer_name, customer_email,
-		 card_id, card_name, variant_name, language, quantity,
-		 price_usd, price_cop, status, return_reason)
-	SELECT u.id, u.user_id,
-	       TRIM(COALESCE(usr.first_name,'') || ' ' || COALESCE(usr.last_name,'')), COALESCE(usr.email,''),
-	       c.id, c.name, cv.variant_name, il.language, u.quantity,
-	       il.price_usd, il.price_cop, $3, NULLIF($4, '')
-	FROM updated u
-	JOIN inventory_listings il ON il.id = u.listing_id
-	JOIN card_variants cv ON cv.id = il.variant_id
-	JOIN cards c ON c.id = cv.card_id
-	JOIN users usr ON usr.id = u.user_id
-`
-
-// confirmReservationsTx confirma las reservas que sostenían el pago y registra
-// el historial 'sold'. Devuelve true si alguna ya no estaba activa (el stock
-// pudo haberse liberado), lo que obliga a revisar el pedido a mano.
+// confirmReservationsTx consume las líneas del carrito que sostenían un pago ya
+// aprobado. Devuelve true si alguna ya no existía (el cliente cambió el carrito
+// mientras pagaba), lo que marca el pedido para revisión manual.
 func confirmReservationsTx(ctx context.Context, tx pgx.Tx, ids []int64) (bool, error) {
 	if len(ids) == 0 {
 		return false, nil
 	}
-	var active int
-	if err := tx.QueryRow(ctx, `
-		SELECT count(*)::int FROM cart_reservations WHERE id = ANY($1) AND status = 'active'
-	`, ids).Scan(&active); err != nil {
-		return false, fmt.Errorf("contar reservas activas: %w", err)
+	rows, err := tx.Query(ctx, `
+		DELETE FROM cart_items WHERE id = ANY($1) RETURNING id
+	`, ids)
+	if err != nil {
+		return false, fmt.Errorf("consumir líneas del carrito: %w", err)
 	}
-	if _, err := tx.Exec(ctx, reserveToLogSQL, ids, "confirmed", "sold", ""); err != nil {
-		return false, fmt.Errorf("confirmar reservas del pago: %w", err)
+	defer rows.Close()
+	deleted := 0
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return false, err
+		}
+		deleted++
 	}
-	return active < len(ids), nil
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return deleted < len(ids), nil
 }
 
-// releaseReservationsTx libera las reservas (el stock vuelve al inventario) y
-// registra el historial 'returned' con su motivo. Es idempotente: solo toca las
-// 'active'.
+// releaseReservationsTx ya no hace nada: el carrito no aparta stock y se
+// conserva cuando un pago falla o vence.
 func releaseReservationsTx(ctx context.Context, tx pgx.Tx, ids []int64, reason string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	if _, err := tx.Exec(ctx, reserveToLogSQL, ids, "released", "returned", reason); err != nil {
-		return fmt.Errorf("liberar reservas: %w", err)
-	}
 	return nil
 }
 
@@ -945,16 +935,13 @@ func logSaleCardReservationsTx(ctx context.Context, tx pgx.Tx, saleID int64, sta
 			(reservation_id, user_id, customer_name, customer_email,
 			 card_id, card_name, variant_name, language, quantity,
 			 price_usd, price_cop, status, return_reason)
-		SELECT cr.id, cr.user_id,
+		SELECT si.id, s.user_id,
 		       TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')), COALESCE(u.email, ''),
-		       c.id, c.name, cv.variant_name, il.language, cr.quantity,
-		       il.price_usd, il.price_cop, $2, NULLIF($3, '')
+		       si.card_id, si.card_name, COALESCE(si.variant_name, ''), si.language, si.quantity,
+		       si.price_usd, si.price_cop, $2, NULLIF($3, '')
 		FROM sales s
-		JOIN cart_reservations cr ON cr.id = ANY(s.reservation_ids)
-		JOIN inventory_listings il ON il.id = cr.listing_id
-		JOIN card_variants cv ON cv.id = il.variant_id
-		JOIN cards c ON c.id = cv.card_id
-		JOIN users u ON u.id = cr.user_id
+		JOIN sale_items si ON si.sale_id = s.id
+		LEFT JOIN users u ON u.id = s.user_id
 		WHERE s.id = $1
 	`, saleID, status, reason); err != nil {
 		return fmt.Errorf("registrar historial de cartas del pedido %d: %w", saleID, err)
@@ -1120,36 +1107,19 @@ func (r *SaleRepository) MarkCheckoutPending(ctx context.Context, reference stri
 		return c, false, tx.Commit(ctx)
 	}
 
-	var stockUntil time.Time
 	err = tx.QueryRow(ctx, `
 		UPDATE payment_checkouts
 		SET payment_pending_at = now(),
 		    expires_at = GREATEST(expires_at, created_at + make_interval(secs => $2))
 		WHERE reference = $1 AND created_at + make_interval(secs => $2) > now()
-		RETURNING payment_pending_at, expires_at, expires_at + make_interval(secs => $3)
-	`, reference, window.Seconds(), grace.Seconds()).Scan(&c.PaymentPendingAt, &c.ExpiresAt, &stockUntil)
+		RETURNING payment_pending_at, expires_at
+	`, reference, window.Seconds()).Scan(&c.PaymentPendingAt, &c.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// La ventana ya pasó: el pago se resuelve como tardío si llega a entrar.
 		return c, false, tx.Commit(ctx)
 	}
 	if err != nil {
 		return sale.CheckoutIntent{}, false, fmt.Errorf("marcar pago en proceso: %w", err)
-	}
-	if len(c.ReservationIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
-			UPDATE cart_reservations SET expires_at = GREATEST(expires_at, $2)
-			WHERE id = ANY($1) AND status = 'active'
-		`, c.ReservationIDs, stockUntil); err != nil {
-			return sale.CheckoutIntent{}, false, fmt.Errorf("retener reservas del pago en proceso: %w", err)
-		}
-	}
-	if len(c.ProductReservationIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
-			UPDATE product_reservations SET expires_at = GREATEST(expires_at, $2)
-			WHERE id = ANY($1) AND status = 'active'
-		`, c.ProductReservationIDs, stockUntil); err != nil {
-			return sale.CheckoutIntent{}, false, fmt.Errorf("retener productos del pago en proceso: %w", err)
-		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return sale.CheckoutIntent{}, false, err

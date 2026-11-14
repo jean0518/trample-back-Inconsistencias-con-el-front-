@@ -175,7 +175,7 @@ func TestRenderCorreosDelCicloDeCompra(t *testing.T) {
 			"Recibimos tu pedido #7", []string{"#7", "disponibles", "confirmación del pedido"}},
 		{"pago vencido", func() error {
 			return m.SendPaymentFailed(ctx, "a@b.co", "Ana", out.PaymentFailure{Reference: "TRM-1", TotalCOP: 45000, Expired: true})
-		}, "Tu pedido fue cancelado: no recibimos el pago", []string{"TRM-1", "2 horas", "No se hizo ningún cobro"}},
+		}, "Tu intento de pago expiró", []string{"TRM-1", "carrito sigue guardado", "No se hizo ningún cobro"}},
 		{"recordatorio", func() error { return m.SendPickupReminder(ctx, "a@b.co", "Ana", pickup) },
 			"Recuerda recoger tu pedido #8", []string{"martes 13 de octubre de 2026"}},
 		{"cancelación solicitada", func() error { return m.SendCancelRequested(ctx, "a@b.co", "Ana", pickup) },

@@ -225,13 +225,8 @@ func main() {
 	bgCtx, cancelBg := context.WithCancel(context.Background())
 	go runPriceRefreshJob(bgCtx, priceRefresherUC, log)
 
-	// Libera periódicamente las reservas (stock temporal de 5 min) vencidas.
-	go releaseExpiredLoop(log, reservationRepo)
-	// Lo mismo para las reservas de productos.
-	go releaseExpiredProductsLoop(log, productReservationRepo)
-
 	// Cierra los pagos en línea que el cliente nunca llegó a completar dentro de
-	// la ventana de retención, devolviendo el stock reservado.
+	// la ventana de pago. El carrito se conserva: no vence.
 	go expireCheckoutsLoop(log, expireCheckoutsUC)
 
 	// Cancela los pedidos de recogida en tienda que no se recogieron dentro de
@@ -292,43 +287,6 @@ func runPriceRefreshJob(ctx context.Context, refresher *appCatalog.PriceRefreshe
 			return
 		case <-ticker.C:
 			refreshUntilCaughtUp()
-		}
-	}
-}
-
-// releaseExpiredLoop libera en un ciclo las reservas de carrito vencidas
-// (5 minutos) restaurando el stock al inventario.
-func releaseExpiredLoop(log *slog.Logger, repo *postgres.ReservationRepository) {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		n, err := repo.ReleaseExpired(ctx)
-		cancel()
-		if err != nil {
-			log.Error("liberar reservas expiradas", slog.Any("error", err))
-			continue
-		}
-		if n > 0 {
-			log.Info("reservas expiradas liberadas", slog.Int64("count", n))
-		}
-	}
-}
-
-// releaseExpiredProductsLoop libera las reservas de productos vencidas (5 minutos).
-func releaseExpiredProductsLoop(log *slog.Logger, repo *postgres.ProductReservationRepositoryPG) {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		n, err := repo.ReleaseExpired(ctx)
-		cancel()
-		if err != nil {
-			log.Error("liberar reservas de productos expiradas", slog.Any("error", err))
-			continue
-		}
-		if n > 0 {
-			log.Info("reservas de productos expiradas liberadas", slog.Int64("count", n))
 		}
 	}
 }

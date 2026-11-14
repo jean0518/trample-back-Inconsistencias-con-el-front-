@@ -117,16 +117,15 @@ func (r *GameRepository) DeleteWithProducts(ctx context.Context, id int64) (int6
 			 WHERE status = 'open'
 			   AND product_reservation_ids && COALESCE((
 			         SELECT array_agg(pr.id)
-			           FROM product_reservations pr
+			           FROM product_cart_items pr
 			           JOIN products p ON p.id = pr.product_id
 			          WHERE LOWER(TRIM(p.game)) = ANY($1)
-			            AND pr.status = 'active'
 			       ), '{}'::bigint[])`, games); err != nil {
 			return fmt.Errorf("cerrar pagos de los productos del juego: %w", err)
 		}
 
 		if _, err := tx.Exec(ctx, `
-			DELETE FROM product_reservations
+			DELETE FROM product_cart_items
 			 WHERE product_id IN (SELECT id FROM products WHERE LOWER(TRIM(game)) = ANY($1))`, games); err != nil {
 			return fmt.Errorf("borrar reservas de los productos del juego: %w", err)
 		}

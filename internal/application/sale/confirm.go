@@ -17,15 +17,16 @@ import (
 )
 
 const (
-	// defaultHoldMinutes es la ventana de retención del stock mientras el
-	// cliente paga en la pasarela. Es configurable (BOLD_PAYMENT_HOLD_MINUTES)
-	// porque el carrito usa 5 minutos y esta ventana debe ser generosa: Bold
-	// deja el link de pago activo 24 horas.
+	// defaultHoldMinutes es la ventana del checkout mientras el cliente paga en
+	// la pasarela. Es configurable (BOLD_PAYMENT_HOLD_MINUTES). El carrito no
+	// retiene stock; esta ventana solo controla cuándo se cierra el intento de
+	// pago.
 	defaultHoldMinutes = 30
-	// paymentGraceMinutes es el margen que se agrega a la retención del stock más
-	// allá del vencimiento que ve la pasarela. Bold deja de aceptar pagos nuevos al
-	// vencer, pero uno que ya estaba en curso (PSE, transferencia bancaria) puede
-	// aprobarse minutos después: sin margen, el stock ya se habría liberado.
+	// paymentGraceMinutes es el margen que se agrega a la ventana del checkout
+	// más allá del vencimiento que ve la pasarela. Bold deja de aceptar pagos
+	// nuevos al vencer, pero uno que ya estaba en curso (PSE, transferencia
+	// bancaria) puede aprobarse minutos después y todavía debe poder crear el
+	// pedido.
 	paymentGraceMinutes = 5
 	// minOnlinePaymentCOP es el monto mínimo que acepta la pasarela.
 	minOnlinePaymentCOP = 1000
@@ -288,6 +289,11 @@ func priceCart(
 		}
 
 		for _, it := range active {
+			// El carrito no aparta stock: si otro cliente compró antes, el pago
+			// se rechaza aquí y no se crea ningún pedido (RN-CAR-03).
+			if it.Quantity > it.MaxQuantity {
+				return pricedCart{}, sale.ErrInsufficientStock
+			}
 			// Se redondea al peso (no se trunca): un precio de 12345.9 se cobra como
 			// 12346, no como 12345.
 			priceCOP := int64(math.Round(it.PriceCOP))
@@ -323,6 +329,9 @@ func priceCart(
 			return pricedCart{}, sale.ErrReservationExpired
 		}
 		for _, it := range active {
+			if it.Quantity > it.MaxQuantity {
+				return pricedCart{}, sale.ErrInsufficientStock
+			}
 			cart.totalCOP += it.PriceCOP * int64(it.Quantity)
 			productID := it.ProductID
 			cart.productItems = append(cart.productItems, sale.ProductItem{

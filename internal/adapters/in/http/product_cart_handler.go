@@ -3,14 +3,13 @@ package http
 import (
 	"errors"
 	"net/http"
-	"time"
 
 	appProduct "trample-back/internal/application/product"
 	"trample-back/internal/domain/product"
 )
 
-// ProductCartHandler es el carrito de productos. Va aparte del de cartas
-// (/cart): mismas reglas de reserva de 5 minutos, rutas y respuestas propias.
+// ProductCartHandler es el carrito persistente de productos. Va aparte del de
+// cartas (/cart): mismas reglas (no aparta stock ni vence), rutas propias.
 type ProductCartHandler struct {
 	cart *appProduct.CartUseCase
 }
@@ -25,21 +24,19 @@ type productCartItemResponse struct {
 	ProductID int64  `json:"product_id"`
 	Title     string `json:"title"`
 	Quantity  int    `json:"quantity"`
-	// MaxQuantity es el tope del selector de cantidad: stock comprable para
-	// esta línea, contando lo que ya aparta.
+	// MaxQuantity es el tope del selector de cantidad: stock físico disponible.
 	MaxQuantity int   `json:"max_quantity"`
 	PriceCOP    int64 `json:"price_cop"`
 	// LineTotalCOP es price_cop × quantity, para que el front no recalcule.
 	LineTotalCOP int64  `json:"line_total_cop"`
 	Image        string `json:"image"`
-	ExpiresAt    string `json:"expires_at"`
 }
 
 func toProductCartItem(r product.Reservation) productCartItemResponse {
 	return productCartItemResponse{
 		ID: r.ID, ProductID: r.ProductID, Title: r.Title, Quantity: r.Quantity, MaxQuantity: r.MaxQuantity,
 		PriceCOP: r.PriceCOP, LineTotalCOP: r.PriceCOP * int64(r.Quantity),
-		Image: r.ImageURL, ExpiresAt: r.ExpiresAt.UTC().Format(time.RFC3339),
+		Image: r.ImageURL,
 	}
 }
 
@@ -101,8 +98,8 @@ func (h *ProductCartHandler) List(w http.ResponseWriter, r *http.Request) {
 	JSON(w, http.StatusOK, resp)
 }
 
-// UpdateQuantity cambia la cantidad de un producto apartado. No renueva los 5
-// minutos de la reserva; bajar la cantidad libera stock.
+// UpdateQuantity cambia la cantidad de una línea del carrito. No vence ni
+// aparta stock; solo valida que quepa en el inventario.
 //
 //	@Router /cart/products/{id} [patch]
 func (h *ProductCartHandler) UpdateQuantity(w http.ResponseWriter, r *http.Request) {

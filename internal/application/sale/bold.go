@@ -99,6 +99,11 @@ func (uc *CheckPaymentStatusUseCase) Execute(ctx context.Context, userID, refere
 		// cobrado.
 		created, err := uc.sales.ApprovePayment(context.WithoutCancel(ctx), reference, tx.PaymentID, tx.AmountCOP)
 		if err != nil {
+			// RN-CAR-03: el stock se agotó entre abrir el pago y aprobarse. No se
+			// crea pedido; el checkout queda rechazado y se informa al cliente.
+			if errors.Is(err, sale.ErrInsufficientStock) {
+				return sale.PaymentStatus{Reference: reference, Status: sale.CheckoutFailed, GatewayStatus: "insufficient_stock"}, nil
+			}
 			return sale.PaymentStatus{}, err
 		}
 		logIfNeedsReview(created)
@@ -222,6 +227,13 @@ func (uc *ProcessPaymentEventUseCase) apply(ctx context.Context, evt payment.Eve
 		}
 		created, err := uc.sales.ApprovePayment(ctx, evt.Reference, paymentID, paid)
 		if err != nil {
+			// RN-CAR-03: sin stock no hay pedido. El checkout ya quedó rechazado;
+			// se responde como evento procesado para que la pasarela no reintente.
+			if errors.Is(err, sale.ErrInsufficientStock) {
+				uc.notifyFailure(ctx, evt.Reference, false)
+				slog.Warn("pago sin stock: no se creó pedido", slog.String("reference", evt.Reference))
+				return nil
+			}
 			return fmt.Errorf("aprobar pago de %s: %w", evt.Reference, err)
 		}
 		logIfNeedsReview(created)

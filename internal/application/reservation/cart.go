@@ -7,10 +7,8 @@ import (
 	"trample-back/internal/ports/out"
 )
 
-const holdMinutes = 5
-
-// CartUseCase agrupa las operaciones del carrito apoyadas en el stock
-// temporal de 5 minutos.
+// CartUseCase agrupa las operaciones del carrito persistente. Las líneas no
+// vencen y no apartan stock: solo se valida que quepan en el inventario.
 type CartUseCase struct {
 	repo out.ReservationRepository
 }
@@ -20,19 +18,16 @@ func NewCartUseCase(repo out.ReservationRepository) *CartUseCase {
 }
 
 // Add agrega N unidades de una carta en un idioma al carrito. Si ya hay una
-// reserva activa del usuario para esa carta+idioma, la incrementa (renovando
-// los 5 minutos). Valida contra el stock realmente comprable (el del
-// inventario menos lo reservado por cualquier usuario), de modo que no se
-// pueda exceder la disponibilidad aunque ya figure en el carrito.
+// línea activa del usuario para esa carta+idioma, la incrementa. Valida contra
+// el stock físico del inventario, sin apartar unidades.
 func (uc *CartUseCase) Add(ctx context.Context, input reservation.ReserveInput) (reservation.Reservation, error) {
 	if input.UserID == "" || input.CardID <= 0 || input.Quantity <= 0 {
 		return reservation.Reservation{}, reservation.ErrInvalidListing
 	}
-	return uc.repo.Reserve(ctx, input, holdMinutes)
+	return uc.repo.Reserve(ctx, input, 0)
 }
 
-// Cart devuelve el contenido actual del carrito (reservas activas) del
-// usuario.
+// Cart devuelve el contenido actual del carrito del usuario.
 func (uc *CartUseCase) Cart(ctx context.Context, userID string) ([]reservation.Reservation, error) {
 	items, err := uc.repo.ListActiveByUser(ctx, userID)
 	if err != nil {
@@ -44,14 +39,13 @@ func (uc *CartUseCase) Cart(ctx context.Context, userID string) ([]reservation.R
 	return items, nil
 }
 
-// Remove libera una reserva activa del usuario y restaura el stock.
+// Remove quita una línea del carrito del usuario.
 func (uc *CartUseCase) Remove(ctx context.Context, userID string, id int64) error {
 	return uc.repo.Remove(ctx, userID, id)
 }
 
-// UpdateQuantity cambia la cantidad de una línea del carrito sin renovar los 5
-// minutos, para que editar no sirva para alargar la reserva indefinidamente.
-// Bajar libera stock; para quitar la línea está Remove.
+// UpdateQuantity cambia la cantidad de una línea del carrito. Para quitar la
+// línea está Remove.
 func (uc *CartUseCase) UpdateQuantity(ctx context.Context, userID string, id int64, quantity int) (reservation.Reservation, error) {
 	if quantity < 1 {
 		return reservation.Reservation{}, reservation.ErrInvalidQuantity

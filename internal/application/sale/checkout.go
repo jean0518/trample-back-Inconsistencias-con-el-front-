@@ -8,17 +8,15 @@ import (
 	"time"
 
 	"trample-back/internal/domain/payment"
-	"trample-back/internal/domain/product"
-	"trample-back/internal/domain/reservation"
 	"trample-back/internal/domain/sale"
 	"trample-back/internal/ports/out"
 )
 
 // CreateCheckoutUseCase prepara el pago en línea con la pasarela.
 //
-// Es el equivalente de "el cliente pulsó Pagar": valida el pedido, extiende la
-// retención del stock y devuelve los datos que el frontend necesita para abrir
-// el modal de Bold.
+// Es el equivalente de "el cliente pulsó Pagar": valida el pedido, comprueba
+// que el stock siga disponible y devuelve los datos que el frontend necesita
+// para abrir el modal de Bold.
 //
 // Lo importante es lo que NO hace: no registra ningún pedido. Lo que guarda es
 // una intención de pago (sale.CheckoutIntent) identificada por la misma
@@ -129,14 +127,8 @@ func (uc *CreateCheckoutUseCase) Execute(ctx context.Context, input sale.Confirm
 	reuse := err == nil && matches(checkout)
 
 	if reuse {
-		// Se renueva la ventana completa: el stock queda retenido y el checkout
-		// sigue vivo durante el mismo tiempo. Ambas cosas van juntas porque el
-		// barrido usa `expires_at` para decidir a qué checkout liberarle las
-		// cartas; si solo se moviera el stock, podría soltarlo mientras el
-		// cliente sigue pagando.
-		if err := uc.holdStock(ctx, input.UserID, ids, productIDs); err != nil {
-			return CreateCheckoutResult{}, err
-		}
+		// El carrito no aparta stock: solo se renueva la ventana del checkout. La
+		// disponibilidad se volvió a comprobar en priceCart al empezar.
 		expiresAt := now.Add(time.Duration(uc.holdMinutes) * time.Minute)
 		checkout, err = uc.sales.ExtendCheckout(ctx, checkout.Reference, expiresAt)
 		if err != nil {
@@ -188,9 +180,9 @@ func (uc *CreateCheckoutUseCase) createOrJoin(
 	return sale.CheckoutIntent{}, sale.ErrCheckoutConflict
 }
 
-// newCheckout retiene el stock y guarda una intención de pago nueva. El orden
-// importa: primero se aparta el inventario y después se registra el checkout,
-// para no dejar filas huérfanas si la reserva falla.
+// newCheckout guarda una intención de pago nueva. El carrito ya no retiene
+// stock: priceCart comprobó la disponibilidad y el pago la vuelve a comprobar
+// antes de crear la venta.
 func (uc *CreateCheckoutUseCase) newCheckout(
 	ctx context.Context,
 	input sale.ConfirmInput,
@@ -198,10 +190,6 @@ func (uc *CreateCheckoutUseCase) newCheckout(
 	ids []int64,
 	now time.Time,
 ) (sale.CheckoutIntent, error) {
-	if err := uc.holdStock(ctx, input.UserID, ids, input.ProductReservationIDs); err != nil {
-		return sale.CheckoutIntent{}, err
-	}
-
 	intent := sale.CheckoutIntent{
 		Reference:      newPaymentReference(now),
 		UserID:         input.UserID,
@@ -222,30 +210,6 @@ func (uc *CreateCheckoutUseCase) newCheckout(
 		ProductReservationIDs: input.ProductReservationIDs,
 	}
 	return uc.sales.CreateCheckout(ctx, intent)
-}
-
-// holdStock extiende la ventana de las reservas del carrito para que el stock
-// quede retenido mientras el cliente paga en la pasarela (los 5 minutos del
-// carrito solo aplican antes de pulsar Pagar). Dura `paymentGraceMinutes` más
-// que el vencimiento que ve la pasarela, para no soltar el stock de un pago que
-// se aprueba justo al límite.
-func (uc *CreateCheckoutUseCase) holdStock(ctx context.Context, userID string, ids, productIDs []int64) error {
-	minutes := uc.holdMinutes + paymentGraceMinutes
-	if err := uc.reservations.ExtendExpiry(ctx, userID, ids, minutes); err != nil {
-		if errors.Is(err, reservation.ErrNotFound) {
-			return sale.ErrReservationExpired
-		}
-		return err
-	}
-	if len(productIDs) > 0 && uc.products != nil {
-		if err := uc.products.ExtendExpiry(ctx, userID, productIDs, minutes); err != nil {
-			if errors.Is(err, product.ErrNotFound) {
-				return sale.ErrReservationExpired
-			}
-			return err
-		}
-	}
-	return nil
 }
 
 // checkoutRequest arma los datos que viaja a la pasarela. La firma de integridad

@@ -624,14 +624,15 @@ func (f *fakeGateway) GetStatus(context.Context, string) (payment.Status, error)
 // cartReservation construye una reserva de carrito para los tests.
 func cartReservation(id int64, userID string, priceCOP float64, priceUSD float64, qty int) reservation.Reservation {
 	return reservation.Reservation{
-		ID:        id,
-		UserID:    userID,
-		ListingID: id * 10,
-		CardID:    id,
-		CardName:  "Carta",
-		Language:  "Inglés",
-		Quantity:  qty,
-		PriceCOP:  priceCOP,
-		PriceUSD:  priceUSD,
+		ID:          id,
+		UserID:      userID,
+		ListingID:   id * 10,
+		CardID:      id,
+		CardName:    "Carta",
+		Language:    "Inglés",
+		Quantity:    qty,
+		MaxQuantity: qty,
+		PriceCOP:    priceCOP,
+		PriceUSD:    priceUSD,
 	}
 }

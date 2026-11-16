@@ -119,10 +119,11 @@ func NewRouter(h Handlers) http.Handler {
 		r.With(h.AuthMiddleware.RequireAuth).Get("/me", h.Auth.Me)
 	})
 
-	// Scrydex — consultas en vivo a la API externa (solo admin)
+	// Scrydex — consultas en vivo a la API externa (staff con panel inventario)
 	r.Route("/scrydex", func(r chi.Router) {
 		r.Use(h.AuthMiddleware.RequireAuth)
-		r.Use(h.AuthMiddleware.RequireRole(auth.RoleAdmin))
+		r.Use(h.AuthMiddleware.RequireStaff)
+		r.Use(h.AuthMiddleware.RequirePermission(auth.PermInventario))
 		r.Route("/pokemon", func(r chi.Router) {
 			r.Post("/cards", h.Pokemon.Search)
 			r.Post("/cards/price-by-language", h.Pokemon.PriceByLanguage)
@@ -298,11 +299,12 @@ func NewRouter(h Handlers) http.Handler {
 		})
 	})
 
-	// Admin — productos propios de la tienda. Solo el rol admin: ningún
-	// colaborador los crea ni los edita, tenga el panel que tenga.
+	// Admin — productos propios de la tienda (sellado). Staff con el panel
+	// inventario, igual que las cartas; el admin siempre pasa.
 	r.Route("/admin/products", func(r chi.Router) {
 		r.Use(h.AuthMiddleware.RequireAuth)
-		r.Use(h.AuthMiddleware.RequireRole(auth.RoleAdmin))
+		r.Use(h.AuthMiddleware.RequireStaff)
+		r.Use(h.AuthMiddleware.RequirePermission(auth.PermInventario))
 		r.Get("/", h.Products.ListAdmin)
 		r.Post("/", h.Products.Create)
 		r.Patch("/bulk", h.Products.BulkUpdate)

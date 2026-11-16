@@ -34,11 +34,11 @@ func slugTaken(err error) error {
 	return err
 }
 
-const groupColumns = `id, game_id, slug, name, multi, position, active`
+const groupColumns = `id, game_id, slug, name, multi, position, active, section`
 
 func scanGroup(row pgx.Row) (product.CategoryGroup, error) {
 	var g product.CategoryGroup
-	err := row.Scan(&g.ID, &g.GameID, &g.Slug, &g.Name, &g.Multi, &g.Position, &g.Active)
+	err := row.Scan(&g.ID, &g.GameID, &g.Slug, &g.Name, &g.Multi, &g.Position, &g.Active, &g.Section)
 	return g, err
 }
 
@@ -119,13 +119,17 @@ func (r *CategoryRepositoryPG) CreateGroup(ctx context.Context, gameID int64, in
 	if in.Active != nil {
 		active = *in.Active
 	}
+	section := ""
+	if in.Section != nil {
+		section = *in.Section
+	}
 	g, err := scanGroup(r.db.QueryRow(ctx, `
-		INSERT INTO category_groups (game_id, slug, name, multi, position, active)
+		INSERT INTO category_groups (game_id, slug, name, multi, position, active, section)
 		VALUES ($1, $2, $3, $4,
 		        COALESCE($5, (SELECT COALESCE(max(position) + 1, 0) FROM category_groups WHERE game_id = $1)),
-		        $6)
+		        $6, $7)
 		RETURNING `+groupColumns,
-		gameID, in.Slug, in.Name, multi, in.Position, active))
+		gameID, in.Slug, in.Name, multi, in.Position, active, section))
 	if err != nil {
 		return g, fmt.Errorf("crear grupo de categorías: %w", slugTaken(err))
 	}
@@ -163,10 +167,10 @@ func (r *CategoryRepositoryPG) UpdateGroup(ctx context.Context, g product.Catego
 		var err error
 		out, err = scanGroup(tx.QueryRow(ctx, `
 			UPDATE category_groups
-			   SET slug = $2, name = $3, multi = $4, position = $5, active = $6, updated_at = now()
+			   SET slug = $2, name = $3, multi = $4, position = $5, active = $6, section = $7, updated_at = now()
 			 WHERE id = $1
 			RETURNING `+groupColumns,
-			g.ID, g.Slug, g.Name, g.Multi, g.Position, g.Active))
+			g.ID, g.Slug, g.Name, g.Multi, g.Position, g.Active, g.Section))
 		if err != nil {
 			return fmt.Errorf("actualizar grupo de categorías: %w", slugTaken(err))
 		}

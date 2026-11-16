@@ -21,6 +21,8 @@ import (
 const (
 	MaxSlugLength         = 48
 	MaxCategoryNameLength = 80
+	// MaxCategorySectionLength acota la sección de un grupo (solo presentación).
+	MaxCategorySectionLength = 60
 
 	// MaxCategoriesPerProduct y MaxCategoryFilterValues acotan lo que llega del
 	// cliente para que una petición no arme una consulta gigante.
@@ -65,13 +67,16 @@ type Category struct {
 
 // CategoryGroup es un grupo de categorías de un juego, con sus valores.
 type CategoryGroup struct {
-	ID         int64
-	GameID     int64
-	Slug       string
-	Name       string
-	Multi      bool
-	Position   int
-	Active     bool
+	ID       int64
+	GameID   int64
+	Slug     string
+	Name     string
+	Multi    bool
+	Position int
+	Active   bool
+	// Section junta grupos en un mismo desplegable de la tienda; los grupos con
+	// el mismo texto forman la sección. Vacío = grupo suelto.
+	Section    string
 	Categories []Category
 }
 
@@ -108,6 +113,8 @@ type GroupInput struct {
 	Multi    *bool
 	Position *int
 	Active   *bool
+	// Section nil = no tocar; "" = quitar el grupo de su sección.
+	Section *string
 }
 
 // CategoryInput son los datos editables de un valor, con la misma regla.
@@ -185,6 +192,9 @@ func (in GroupInput) ValidateNew() (GroupInput, error) {
 	if reservedGroupSlugs[in.Slug] {
 		return in, fmt.Errorf("el slug %q está reservado, elige otro", in.Slug)
 	}
+	if in.Section, err = normalizeSection(in.Section); err != nil {
+		return in, err
+	}
 	return in, in.validatePosition()
 }
 
@@ -210,6 +220,13 @@ func (in GroupInput) ApplyTo(g CategoryGroup) (CategoryGroup, error) {
 	if err := in.validatePosition(); err != nil {
 		return g, err
 	}
+	section, err := normalizeSection(in.Section)
+	if err != nil {
+		return g, err
+	}
+	if section != nil {
+		g.Section = *section
+	}
 	if in.Multi != nil {
 		g.Multi = *in.Multi
 	}
@@ -220,6 +237,19 @@ func (in GroupInput) ApplyTo(g CategoryGroup) (CategoryGroup, error) {
 		g.Active = *in.Active
 	}
 	return g, nil
+}
+
+// normalizeSection recorta la sección y valida su largo. nil sigue siendo nil
+// para que la edición distinga "no tocar" de "quitar".
+func normalizeSection(s *string) (*string, error) {
+	if s == nil {
+		return nil, nil
+	}
+	v := strings.TrimSpace(*s)
+	if utf8.RuneCountInString(v) > MaxCategorySectionLength {
+		return nil, fmt.Errorf("la sección supera los %d caracteres", MaxCategorySectionLength)
+	}
+	return &v, nil
 }
 
 func (in GroupInput) validatePosition() error {

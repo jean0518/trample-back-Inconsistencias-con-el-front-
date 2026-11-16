@@ -444,7 +444,7 @@ func (r *CardRepository) ListCards(ctx context.Context, p out.ListCardsParams) (
 						FROM (
 							SELECT
 							il2.language AS name,
-							GREATEST(SUM(il2.quantity) - COALESCE(MAX(r2.reserved), 0), 0)::int AS stock,
+							GREATEST(SUM(il2.quantity), 0)::int AS stock,
 							-- Precio de compra en este idioma. Los dos valores salen del
 							-- MISMO listing, el más barato en COP, y no de dos MIN
 							-- independientes: con mínimos sueltos un idioma puede devolver
@@ -458,13 +458,6 @@ func (r *CardRepository) ListCards(ctx context.Context, p out.ListCardsParams) (
 							(array_agg(il2.price_cop::bigint ORDER BY il2.price_cop, il2.id)
 								FILTER (WHERE il2.price_cop > 0))[1] AS price_cop
 							FROM inventory_listings il2
-							LEFT JOIN LATERAL (
-								SELECT SUM(cr2.quantity)::int AS reserved
-								FROM cart_reservations cr2
-								JOIN inventory_listings crl2 ON crl2.id = cr2.listing_id
-								JOIN card_variants crv2 ON crv2.id = crl2.variant_id
-								WHERE crv2.id = cv.id AND cr2.status = 'active' AND crl2.language = il2.language
-							) r2 ON true
 							WHERE il2.variant_id = cv.id AND il2.status = 'active' AND il2.quantity > 0
 							  AND il2.language IS NOT NULL AND il2.language <> ''
 							GROUP BY il2.language
@@ -477,23 +470,16 @@ func (r *CardRepository) ListCards(ctx context.Context, p out.ListCardsParams) (
 				'[]'
 			)::text,
 			COALESCE((
-				SELECT GREATEST(SUM(il.quantity) - COALESCE(MAX(cr.reserved), 0), 0)
+				SELECT GREATEST(SUM(il.quantity), 0)
 				FROM inventory_listings il
 				JOIN card_variants lcv ON lcv.id = il.variant_id
-				LEFT JOIN LATERAL (
-					SELECT SUM(cr2.quantity)::int AS reserved
-					FROM cart_reservations cr2
-					JOIN inventory_listings crl ON crl.id = cr2.listing_id
-					JOIN card_variants crv ON crv.id = crl.variant_id
-					WHERE crv.card_id = c.id AND crl.language = il.language AND cr2.status = 'active'
-				) cr ON true
 				WHERE lcv.card_id = c.id AND il.status = 'active' AND il.quantity > 0
 			), 0)::int AS stock,
 			COALESCE((
 				SELECT json_agg(l ORDER BY l.stock DESC)
 				FROM (
 				SELECT il.language AS name,
-				       GREATEST(SUM(il.quantity) - COALESCE(MAX(cr.reserved), 0), 0)::int AS stock,
+				       GREATEST(SUM(il.quantity), 0)::int AS stock,
 				       -- Precio "desde" de la carta en este idioma. Ambos valores
 				       -- vienen del mismo listing, el más barato en COP, por el mismo
 				       -- motivo que arriba; el FILTER no los saca del stock.
@@ -503,13 +489,6 @@ func (r *CardRepository) ListCards(ctx context.Context, p out.ListCardsParams) (
 					       FILTER (WHERE il.price_cop > 0))[1] AS price_cop
 				FROM inventory_listings il
 				JOIN card_variants lcv ON lcv.id = il.variant_id
-				LEFT JOIN LATERAL (
-					SELECT SUM(cr2.quantity)::int AS reserved
-					FROM cart_reservations cr2
-					JOIN inventory_listings crl ON crl.id = cr2.listing_id
-					JOIN card_variants crv ON crv.id = crl.variant_id
-					WHERE crv.card_id = c.id AND crl.language = il.language AND cr2.status = 'active'
-				) cr ON true
 				WHERE lcv.card_id = c.id AND il.status = 'active' AND il.quantity > 0
 				  AND il.language IS NOT NULL AND il.language <> ''
 				GROUP BY il.language

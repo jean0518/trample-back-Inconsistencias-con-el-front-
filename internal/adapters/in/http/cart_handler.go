@@ -27,13 +27,11 @@ type cartItemResponse struct {
 	VariantName string `json:"variant_name"`
 	Language    string `json:"language"` // idioma de la carta en el carrito
 	Quantity    int    `json:"quantity"`
-	// MaxQuantity es el tope del selector de cantidad: stock comprable para
-	// esta línea, contando lo que ya aparta.
+	// MaxQuantity es el tope del selector de cantidad: stock físico disponible.
 	MaxQuantity int     `json:"max_quantity"`
 	PriceUSD    float64 `json:"price_usd"`
 	PriceCOP    float64 `json:"price_cop"`
 	CardImage   string  `json:"card_image"`
-	ExpiresAt   string  `json:"expires_at"`
 }
 
 func newCartItemResponse(r reservation.Reservation) cartItemResponse {
@@ -49,7 +47,6 @@ func newCartItemResponse(r reservation.Reservation) cartItemResponse {
 		PriceUSD:    r.PriceUSD,
 		PriceCOP:    r.PriceCOP,
 		CardImage:   r.CardImage,
-		ExpiresAt:   r.ExpiresAt.Format("2006-01-02T15:04:05Z"),
 	}
 }
 
@@ -60,7 +57,7 @@ type addToCartRequest struct {
 	Quantity    int    `json:"quantity"`
 }
 
-// AddToCart agrega una carta al carrito, reservando su stock por 5 minutos.
+// AddToCart agrega una carta al carrito persistente. No aparta stock.
 //
 //	@Summary      Agregar al carrito
 //	@Tags         cart
@@ -146,8 +143,8 @@ type updateCartItemRequest struct {
 	Quantity int `json:"quantity"`
 }
 
-// UpdateCartItem cambia la cantidad de una línea del carrito. No renueva los 5
-// minutos de la reserva; bajar la cantidad libera stock.
+// UpdateCartItem cambia la cantidad de una línea del carrito. El carrito no
+// vence ni aparta stock; solo se valida que la cantidad quepa en el inventario.
 //
 //	@Summary      Editar cantidad en el carrito
 //	@Tags         cart

@@ -163,7 +163,7 @@ func (m *Mailer) SendPaymentFailed(ctx context.Context, to, name string, f out.P
 	v.Voided = f.Voided
 	v.Expired = f.Expired
 	if f.Expired {
-		v.Title = "Tu pedido fue cancelado: no recibimos el pago – Trample Store"
+		v.Title = "Tu intento de pago expiró – Trample Store"
 		v.Tag = "Pedido cancelado"
 		v.Preheader = "El pago no se confirmó a tiempo. No se hizo ningún cobro."
 		v.ButtonURL, v.ButtonLabel = m.brand.siteURL("/cartas"), "Volver a la tienda"
@@ -269,18 +269,18 @@ Tus cartas quedan apartadas hasta 2 horas. Cuando el pago se confirme te enviare
 ` + helpText("¿Tienes dudas?") + buttonText)
 
 var failedHTML = newHTML(tag(cDanger) + `
-{{if .Expired}}<h1 style="` + sH1 + `">Tu pedido fue cancelado</h1>
-<p style="` + sP + `">Hola {{.Name}}, no recibimos la confirmación de tu pago de <strong style="color:` + cText + `">{{.Total}}</strong> (referencia {{.Reference}}) dentro de las 2 horas, así que cancelamos el pedido y las cartas volvieron a estar disponibles.</p>
+{{if .Expired}}<h1 style="` + sH1 + `">Tu intento de pago expiró</h1>
+<p style="` + sP + `">Hola {{.Name}}, no recibimos la confirmación de tu pago de <strong style="color:` + cText + `">{{.Total}}</strong> (referencia {{.Reference}}) dentro de la ventana de pago, así que cerramos el intento. Tu carrito sigue guardado.</p>
 ` + panel(cDanger, `No se hizo ningún cobro. Si tu banco sí te descontó el dinero, escríbenos con la referencia y lo resolvemos.`) + helpHTML("¿Necesitas ayuda?") + `
 {{else if .Voided}}<h1 style="` + sH1 + `">Tu pago fue anulado</h1>
 <p style="` + sP + `">Hola {{.Name}}, tu pago de <strong style="color:` + cText + `">{{.Total}}</strong> (referencia {{.Reference}}) fue anulado. Si ya te lo cobraron, el reembolso lo gestiona tu banco o te contactaremos.</p>
 {{else}}<h1 style="` + sH1 + `">No pudimos procesar tu pago</h1>
 <p style="` + sP + `">Hola {{.Name}}, tu pago de <strong style="color:` + cText + `">{{.Total}}</strong> (referencia {{.Reference}}) no se completó. <strong style="color:` + cText + `">No se hizo ningún cobro</strong> por este intento.</p>
-` + panel(cDanger, `Puedes volver al carrito e intentarlo de nuevo con otro medio de pago. Tus cartas siguen apartadas por un tiempo limitado.`) + `{{end}}` + buttonHTML)
+` + panel(cDanger, `Puedes volver al carrito e intentarlo de nuevo con otro medio de pago. Tu carrito sigue guardado y el stock se valida al pagar.`) + `{{end}}` + buttonHTML)
 
-var failedText = newText(`{{if .Expired}}Tu pedido fue cancelado
+var failedText = newText(`{{if .Expired}}Tu intento de pago expiró
 
-Hola {{.Name}}, no recibimos la confirmación de tu pago de {{.Total}} (referencia {{.Reference}}) dentro de las 2 horas, así que cancelamos el pedido y las cartas volvieron a estar disponibles.
+Hola {{.Name}}, no recibimos la confirmación de tu pago de {{.Total}} (referencia {{.Reference}}) dentro de la ventana de pago, así que cerramos el intento. Tu carrito sigue guardado.
 
 No se hizo ningún cobro. Si tu banco sí te descontó el dinero, escríbenos con la referencia y lo resolvemos.
 
@@ -292,6 +292,6 @@ Hola {{.Name}}, tu pago de {{.Total}} (referencia {{.Reference}}) fue anulado. S
 
 Hola {{.Name}}, tu pago de {{.Total}} (referencia {{.Reference}}) no se completó. No se hizo ningún cobro por este intento.
 
-Puedes volver al carrito e intentarlo de nuevo con otro medio de pago. Tus cartas siguen apartadas por un tiempo limitado.
+Puedes volver al carrito e intentarlo de nuevo con otro medio de pago. Tu carrito sigue guardado y el stock se valida al pagar.
 {{end}}{{if .ButtonURL}}
 {{.ButtonLabel}}: {{.ButtonURL}}{{end}}`)

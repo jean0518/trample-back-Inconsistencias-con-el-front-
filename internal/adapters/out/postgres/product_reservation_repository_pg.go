@@ -9,7 +9,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"trample-back/internal/domain/product"
-	"trample-back/internal/domain/reservation"
 )
 
 // ProductReservationRepositoryPG es el stock temporal de los productos. Sigue
@@ -57,30 +56,30 @@ func (r *ProductReservationRepositoryPG) Reserve(ctx context.Context, in product
 			return product.ErrNotFound
 		}
 
-		var reserved int
+		var current int
 		if err := tx.QueryRow(ctx, `
-			SELECT COALESCE(SUM(quantity), 0)::int
-			  FROM product_reservations
-			 WHERE product_id = $1 AND status = 'active'`, in.ProductID).Scan(&reserved); err != nil {
-			return fmt.Errorf("calcular reservado: %w", err)
+			SELECT COALESCE(quantity, 0)::int
+			  FROM product_cart_items
+			 WHERE user_id = $1 AND product_id = $2
+			 FOR UPDATE`, in.UserID, in.ProductID).Scan(&current); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("leer línea del carrito: %w", err)
 		}
-		if stock-reserved < in.Quantity {
+		if current+in.Quantity > stock {
 			return product.ErrInsufficientStock
 		}
 
-		// Upsert por (usuario, producto) activo: una sola línea en el carrito,
-		// con la ventana de 5 minutos renovada. GREATEST para no acortar la
-		// retención más larga de un pago en curso.
+		// Upsert por (usuario, producto): una sola línea por producto, sin
+		// vencimiento ni estado de reserva.
 		err = tx.QueryRow(ctx, `
-			INSERT INTO product_reservations (user_id, product_id, quantity, expires_at, status)
-			VALUES ($1, $2, $3, now() + make_interval(mins => $4), 'active')
-			ON CONFLICT (user_id, product_id) WHERE status = 'active'
-			DO UPDATE SET quantity   = product_reservations.quantity + EXCLUDED.quantity,
-			              expires_at = GREATEST(product_reservations.expires_at, EXCLUDED.expires_at)
-			RETURNING id, quantity, expires_at`,
-			in.UserID, in.ProductID, in.Quantity, holdMinutes).Scan(&res.ID, &res.Quantity, &res.ExpiresAt)
+			INSERT INTO product_cart_items (user_id, product_id, quantity)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (user_id, product_id)
+			DO UPDATE SET quantity   = product_cart_items.quantity + EXCLUDED.quantity,
+			              updated_at = now()
+			RETURNING id, quantity`,
+			in.UserID, in.ProductID, in.Quantity).Scan(&res.ID, &res.Quantity)
 		if err != nil {
-			return fmt.Errorf("crear o incrementar la reserva: %w", err)
+			return fmt.Errorf("agregar producto al carrito: %w", err)
 		}
 
 		// Si cambió la cantidad, el pago abierto que incluía esta línea ya no
@@ -88,14 +87,10 @@ func (r *ProductReservationRepositoryPG) Reserve(ctx context.Context, in product
 		if err := closeProductCheckoutsHoldingTx(ctx, tx, res.ID); err != nil {
 			return err
 		}
-		if err := logProductReservationsTx(ctx, tx, []int64{res.ID}, &in.Quantity, reservation.LogReserved, ""); err != nil {
-			return err
-		}
 
 		res.UserID = in.UserID
 		res.ProductID = in.ProductID
-		// reserved incluía lo que esta línea tenía antes del upsert.
-		res.MaxQuantity = stock - reserved - in.Quantity + res.Quantity
+		res.MaxQuantity = stock
 		res.Title = title
 		res.PriceCOP = priceCOP
 		return tx.QueryRow(ctx, `
@@ -125,16 +120,14 @@ func (r *ProductReservationRepositoryPG) ListActiveByUserAndIDs(ctx context.Cont
 // listActive lista las reservas vigentes; ids nil significa todas las del usuario.
 func (r *ProductReservationRepositoryPG) listActive(ctx context.Context, userID string, ids []int64) ([]product.Reservation, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT pr.id, pr.product_id, pr.quantity, pr.expires_at, p.title, p.price_cop,
-		       GREATEST(p.stock - COALESCE((SELECT SUM(o.quantity) FROM product_reservations o
-		                                     WHERE o.product_id = p.id AND o.status = 'active'
-		                                       AND o.id <> pr.id), 0), 0)::int,
+		SELECT pr.id, pr.product_id, pr.quantity, to_timestamp(0), p.title, p.price_cop,
+		       GREATEST(p.stock, 0)::int,
 		       COALESCE((SELECT pi.url FROM product_images pi
 		                  WHERE pi.product_id = p.id AND pi.url <> ''
 		                  ORDER BY pi.position LIMIT 1), '')
-		  FROM product_reservations pr
+		  FROM product_cart_items pr
 		  JOIN products p ON p.id = pr.product_id
-		 WHERE pr.user_id = $1 AND pr.status = 'active' AND pr.expires_at > now()
+		 WHERE pr.user_id = $1
 		   AND p.status = 'active'
 		   AND ($2::bigint[] IS NULL OR pr.id = ANY($2))
 		 ORDER BY pr.created_at DESC, pr.id DESC`, userID, ids)
@@ -155,20 +148,19 @@ func (r *ProductReservationRepositoryPG) listActive(ctx context.Context, userID 
 	return out, rows.Err()
 }
 
-// ExtendExpiry renueva la ventana de las reservas activas indicadas. Si alguna ya
-// no está activa devuelve product.ErrNotFound.
+// ExtendExpiry ya no modifica el carrito: las líneas no vencen. Solo verifica
+// que sigan existiendo.
 func (r *ProductReservationRepositoryPG) ExtendExpiry(ctx context.Context, userID string, ids []int64, minutes int) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	tag, err := r.db.Exec(ctx, `
-		UPDATE product_reservations
-		   SET expires_at = now() + make_interval(mins => $3)
-		 WHERE user_id = $1 AND id = ANY($2) AND status = 'active'`, userID, ids, minutes)
-	if err != nil {
-		return fmt.Errorf("extender reservas de productos: %w", err)
+	var active int
+	if err := r.db.QueryRow(ctx, `
+		SELECT count(*)::int FROM product_cart_items
+		 WHERE user_id = $1 AND id = ANY($2)`, userID, ids).Scan(&active); err != nil {
+		return fmt.Errorf("verificar líneas del carrito de productos: %w", err)
 	}
-	if int(tag.RowsAffected()) != len(ids) {
+	if active != len(ids) {
 		return product.ErrNotFound
 	}
 	return nil
@@ -178,39 +170,29 @@ func (r *ProductReservationRepositoryPG) ExtendExpiry(ctx context.Context, userI
 func (r *ProductReservationRepositoryPG) Remove(ctx context.Context, userID string, id int64) error {
 	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
-			UPDATE product_reservations SET status = 'released'
-			 WHERE id = $1 AND user_id = $2 AND status = 'active'`, id, userID)
+			DELETE FROM product_cart_items WHERE id = $1 AND user_id = $2`, id, userID)
 		if err != nil {
-			return fmt.Errorf("liberar reserva de producto: %w", err)
+			return fmt.Errorf("quitar producto del carrito: %w", err)
 		}
 		if tag.RowsAffected() == 0 {
 			return product.ErrNotFound
-		}
-		if err := logProductReservationsTx(ctx, tx, []int64{id}, nil, reservation.LogReturned, reservation.ReturnRemoved); err != nil {
-			return err
 		}
 		// Quitar la línea cambia el total: el pago abierto que la incluía ya no sirve.
 		return closeProductCheckoutsHoldingTx(ctx, tx, id)
 	})
 }
 
-// ReleaseActiveByID libera una reserva activa de producto sin importar el
-// usuario. Se usa desde el panel admin para destrabar reservas que quedaron
-// abiertas. Deja el evento 'returned' en el historial y cierra los pagos que la
-// estuvieran reteniendo.
+// ReleaseActiveByID quita una línea del carrito de productos sin importar el
+// usuario. Se usa desde el panel admin para destrabar una línea atascada y
+// cierra los pagos que la estuvieran reteniendo.
 func (r *ProductReservationRepositoryPG) ReleaseActiveByID(ctx context.Context, id int64) error {
 	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
-			UPDATE product_reservations SET status = 'released'
-			 WHERE id = $1 AND status = 'active'`, id)
+		tag, err := tx.Exec(ctx, `DELETE FROM product_cart_items WHERE id = $1`, id)
 		if err != nil {
-			return fmt.Errorf("liberar reserva de producto: %w", err)
+			return fmt.Errorf("quitar producto del carrito: %w", err)
 		}
 		if tag.RowsAffected() == 0 {
 			return product.ErrNotFound
-		}
-		if err := logProductReservationsTx(ctx, tx, []int64{id}, nil, reservation.LogReturned, reservation.ReturnRemoved); err != nil {
-			return err
 		}
 		return closeProductCheckoutsHoldingTx(ctx, tx, id)
 	})
@@ -228,8 +210,8 @@ func (r *ProductReservationRepositoryPG) UpdateQuantity(ctx context.Context, use
 	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		var productID int64
 		err := tx.QueryRow(ctx, `
-			SELECT product_id FROM product_reservations
-			 WHERE id = $1 AND user_id = $2 AND status = 'active' AND expires_at > now()`,
+			SELECT product_id FROM product_cart_items
+			 WHERE id = $1 AND user_id = $2`,
 			id, userID).Scan(&productID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return product.ErrNotFound
@@ -256,8 +238,8 @@ func (r *ProductReservationRepositoryPG) UpdateQuantity(ctx context.Context, use
 		// Se relee con la reserva bloqueada: entre la primera lectura y el
 		// bloqueo del producto pudo venderse, quitarse o vencer.
 		err = tx.QueryRow(ctx, `
-			SELECT quantity, expires_at FROM product_reservations
-			 WHERE id = $1 AND user_id = $2 AND status = 'active' AND expires_at > now()
+			SELECT quantity, to_timestamp(0) FROM product_cart_items
+			 WHERE id = $1 AND user_id = $2
 			   FOR UPDATE`, id, userID).Scan(&res.Quantity, &res.ExpiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return product.ErrNotFound
@@ -279,16 +261,7 @@ func (r *ProductReservationRepositoryPG) UpdateQuantity(ctx context.Context, use
 			return product.ErrCheckoutInProgress
 		}
 
-		// Lo que esta línea ya aparta cuenta como disponible para ella: pasar de
-		// 2 a 3 necesita 1 libre, no 3.
-		var reservedByOthers int
-		if err := tx.QueryRow(ctx, `
-			SELECT COALESCE(SUM(quantity), 0)::int
-			  FROM product_reservations
-			 WHERE product_id = $1 AND status = 'active' AND id <> $2`, productID, id).Scan(&reservedByOthers); err != nil {
-			return fmt.Errorf("calcular reservado: %w", err)
-		}
-		res.MaxQuantity = max(stock-reservedByOthers, 0)
+		res.MaxQuantity = stock
 		// Bajar siempre se permite, aunque el stock haya quedado por debajo.
 		if quantity > res.Quantity && quantity > res.MaxQuantity {
 			return product.ErrInsufficientStock
@@ -308,16 +281,8 @@ func (r *ProductReservationRepositoryPG) UpdateQuantity(ctx context.Context, use
 		}
 
 		if _, err := tx.Exec(ctx, `
-			UPDATE product_reservations SET quantity = $2 WHERE id = $1`, id, quantity); err != nil {
-			return fmt.Errorf("actualizar cantidad de la reserva de producto: %w", err)
-		}
-		// Historial: la diferencia se reservó (subió) o se devolvió (bajó).
-		status, delta, reason := reservation.LogReserved, quantity-res.Quantity, ""
-		if delta < 0 {
-			status, delta, reason = reservation.LogReturned, -delta, reservation.ReturnRemoved
-		}
-		if err := logProductReservationsTx(ctx, tx, []int64{id}, &delta, status, reason); err != nil {
-			return err
+			UPDATE product_cart_items SET quantity = $2, updated_at = now() WHERE id = $1`, id, quantity); err != nil {
+			return fmt.Errorf("actualizar cantidad del carrito de productos: %w", err)
 		}
 		res.Quantity = quantity
 		// Un checkout abierto ya vencido sigue apuntando a la línea con el monto
@@ -330,37 +295,10 @@ func (r *ProductReservationRepositoryPG) UpdateQuantity(ctx context.Context, use
 	return res, nil
 }
 
-// ReleaseExpired libera las reservas vencidas y deja el historial 'returned'
-// (vencida). El stock nunca se descontó al reservar, así que liberar es solo
-// cambiar el estado.
+// ReleaseExpired no hace nada: el carrito de productos no vence. Se mantiene
+// para la interfaz y por compatibilidad con los jobs antiguos.
 func (r *ProductReservationRepositoryPG) ReleaseExpired(ctx context.Context) (int64, error) {
-	var released []int64
-	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			UPDATE product_reservations SET status = 'released'
-			 WHERE status = 'active' AND expires_at <= now()
-			RETURNING id`)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return err
-			}
-			released = append(released, id)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		return logProductReservationsTx(ctx, tx, released, nil, reservation.LogReturned, reservation.ReturnExpired)
-	})
-	if err != nil {
-		return 0, fmt.Errorf("liberar reservas de productos vencidas: %w", err)
-	}
-	return int64(len(released)), nil
+	return 0, nil
 }
 
 // closeProductCheckoutsHoldingTx cierra los checkouts abiertos que incluyen la

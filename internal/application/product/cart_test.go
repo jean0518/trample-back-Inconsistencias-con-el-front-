@@ -47,7 +47,7 @@ func (f *fakeReservations) Reserve(_ context.Context, in product.ReserveInput, h
 		return *mine, nil
 	}
 	f.nextID++
-	r := &product.Reservation{ID: f.nextID, UserID: in.UserID, ProductID: in.ProductID, Quantity: in.Quantity, ExpiresAt: time.Now().Add(time.Duration(hold) * time.Minute)}
+	r := &product.Reservation{ID: f.nextID, UserID: in.UserID, ProductID: in.ProductID, Quantity: in.Quantity, MaxQuantity: stock, ExpiresAt: time.Now().Add(time.Duration(hold) * time.Minute)}
 	f.active[r.ID] = r
 	return *r, nil
 }
@@ -91,7 +91,7 @@ func (f *fakeReservations) UpdateQuantity(_ context.Context, userID string, id i
 }
 func (f *fakeReservations) ReleaseExpired(context.Context) (int64, error) { return 0, nil }
 
-func TestCartAddUsesFiveMinuteHold(t *testing.T) {
+func TestCartAddNoUsaExpiracion(t *testing.T) {
 	repo := newFakeReservations()
 	repo.stock[1] = 5
 	uc := NewCartUseCase(repo)
@@ -99,8 +99,8 @@ func TestCartAddUsesFiveMinuteHold(t *testing.T) {
 	if _, err := uc.Add(context.Background(), product.ReserveInput{UserID: "u1", ProductID: 1, Quantity: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if repo.lastHold != 5 {
-		t.Errorf("la reserva debe durar 5 minutos, fue %d", repo.lastHold)
+	if repo.lastHold != 0 {
+		t.Errorf("el carrito no debe tener retención, fue %d", repo.lastHold)
 	}
 }
 

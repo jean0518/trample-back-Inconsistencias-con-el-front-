@@ -29,13 +29,11 @@ func NewProductRepositoryPG(db *pgxpool.Pool, storage out.ImageStorage) *Product
 	return &ProductRepositoryPG{db: db, storage: storage}
 }
 
-// productColumns proyecta el producto con las unidades que hoy sostienen
-// reservas activas. El reservado se calcula aquí y no se guarda: cambia con cada
-// carrito y guardarlo obligaría a mantener dos fuentes de verdad.
+// productColumns proyecta el producto. El carrito no aparta stock, así que
+// `reserved` siempre es 0; se conserva el campo para no romper el contrato.
 const productColumns = `
 	p.id, p.title, p.description, p.price_cop, p.stock, p.status, COALESCE(p.language, ''), COALESCE(p.game, ''),
-	COALESCE((SELECT sum(pr.quantity) FROM product_reservations pr
-	          WHERE pr.product_id = p.id AND pr.status = 'active'), 0)::int AS reserved,
+	0::int AS reserved,
 	p.created_at, p.updated_at`
 
 func scanProduct(row pgx.Row) (product.Product, error) {
@@ -214,10 +212,9 @@ func (r *ProductRepositoryPG) Delete(ctx context.Context, id int64) error {
 			return err
 		}
 
-		// Las reservas ya no tienen sentido sin producto. Las activas se borran
-		// junto con él: el carrito de ese cliente simplemente deja de listarlo.
-		if _, err := tx.Exec(ctx, `DELETE FROM product_reservations WHERE product_id = $1`, id); err != nil {
-			return fmt.Errorf("borrar reservas del producto: %w", err)
+		// Las líneas del carrito ya no tienen sentido sin producto.
+		if _, err := tx.Exec(ctx, `DELETE FROM product_cart_items WHERE product_id = $1`, id); err != nil {
+			return fmt.Errorf("borrar líneas del carrito del producto: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM products WHERE id = $1`, id); err != nil {
 			return fmt.Errorf("borrar producto: %w", err)
@@ -286,12 +283,10 @@ func (r *ProductRepositoryPG) List(ctx context.Context, f product.ListFilter) ([
 		}
 	}
 	if f.SoldOut != nil {
-		const reserved = `COALESCE((SELECT sum(pr.quantity) FROM product_reservations pr
-		                          WHERE pr.product_id = p.id AND pr.status = 'active'), 0)`
 		if *f.SoldOut {
-			where = append(where, "p.stock <= "+reserved)
+			where = append(where, "p.stock <= 0")
 		} else {
-			where = append(where, "p.stock > "+reserved)
+			where = append(where, "p.stock > 0")
 		}
 	}
 	cond := strings.Join(where, " AND ")

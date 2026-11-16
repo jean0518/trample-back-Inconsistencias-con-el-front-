@@ -128,20 +128,15 @@ func TestCreateCheckout_SumaEnvioADomicilio(t *testing.T) {
 	}
 }
 
-func TestCreateCheckout_RetieneElStock(t *testing.T) {
+func TestCreateCheckout_NoRetieneElStock(t *testing.T) {
 	uc, reservations, _, _ := newCheckoutFixture()
 
 	if _, err := uc.Execute(context.Background(), onlineInput(), []int64{1, 2}); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 
-	if len(reservations.extended) != 1 {
-		t.Fatalf("ExtendExpiry llamado %d veces, se esperaba 1", len(reservations.extended))
-	}
-	call := reservations.extended[0]
-	// 30 min de ventana de pago + el margen para un pago que se aprueba al límite.
-	if want := 30 + paymentGraceMinutes; call.minutes != want {
-		t.Errorf("retención = %d min, se esperaban %d", call.minutes, want)
+	if len(reservations.extended) != 0 {
+		t.Fatalf("el carrito no debe apartar stock; ExtendExpiry llamado %d veces", len(reservations.extended))
 	}
 }
 
@@ -191,11 +186,13 @@ func TestCreateCheckout_CierraElCheckoutSiCambioElCarrito(t *testing.T) {
 	if sales.createCalls != 2 {
 		t.Errorf("CreateCheckout llamado %d veces, se esperaban 2", sales.createCalls)
 	}
-	// La reserva 1 sigue en el carrito: el checkout nuevo debe retenerla, no
-	// perderla por haber cerrado el anterior.
-	last := reservations.extended[len(reservations.extended)-1]
-	if len(last.ids) != 1 || last.ids[0] != 1 {
-		t.Errorf("el checkout nuevo retuvo %v, se esperaba [1]", last.ids)
+	// El carrito no aparta stock: el checkout nuevo solo debe llevar la línea
+	// que sigue en el carrito.
+	if len(reservations.extended) != 0 {
+		t.Errorf("el carrito no debe extender reservas: %+v", reservations.extended)
+	}
+	if got := sales.checkouts[first.Checkout.Reference].Status; got != sale.CheckoutExpired {
+		t.Errorf("el checkout anterior quedó %q", got)
 	}
 }
 

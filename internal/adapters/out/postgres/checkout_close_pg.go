@@ -21,7 +21,7 @@ func closeCheckoutsOfListingTx(ctx context.Context, tx pgx.Tx, listingID int64) 
 		UPDATE payment_checkouts SET status = 'expired'
 		WHERE status = 'open'
 		  AND reservation_ids && COALESCE(
-		        (SELECT array_agg(id) FROM cart_reservations WHERE listing_id = $1 AND status = 'active'),
+		        (SELECT array_agg(id) FROM cart_items WHERE listing_id = $1),
 		        '{}'::bigint[])
 	`, listingID); err != nil {
 		return fmt.Errorf("cerrar checkouts del listing %d: %w", listingID, err)
@@ -34,8 +34,8 @@ func closeCheckoutsOfListingTx(ctx context.Context, tx pgx.Tx, listingID int64) 
 func closeCheckoutsIfStockBelowReservedTx(ctx context.Context, tx pgx.Tx, listingID int64, quantity int) error {
 	var reserved int
 	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(SUM(quantity), 0)::int FROM cart_reservations
-		WHERE listing_id = $1 AND status = 'active'
+		SELECT COALESCE(SUM(quantity), 0)::int FROM cart_items
+		WHERE listing_id = $1
 	`, listingID).Scan(&reserved); err != nil {
 		return fmt.Errorf("calcular reservado del listing %d: %w", listingID, err)
 	}
@@ -52,7 +52,7 @@ func closeCheckoutsOfProductTx(ctx context.Context, tx pgx.Tx, productID int64) 
 		UPDATE payment_checkouts SET status = 'expired'
 		WHERE status = 'open'
 		  AND product_reservation_ids && COALESCE(
-		        (SELECT array_agg(id) FROM product_reservations WHERE product_id = $1 AND status = 'active'),
+		        (SELECT array_agg(id) FROM product_cart_items WHERE product_id = $1),
 		        '{}'::bigint[])
 	`, productID); err != nil {
 		return fmt.Errorf("cerrar checkouts del producto %d: %w", productID, err)
@@ -65,8 +65,8 @@ func closeCheckoutsOfProductTx(ctx context.Context, tx pgx.Tx, productID int64) 
 func closeProductCheckoutsIfStockBelowReservedTx(ctx context.Context, tx pgx.Tx, productID int64, stock int) error {
 	var reserved int
 	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(SUM(quantity), 0)::int FROM product_reservations
-		WHERE product_id = $1 AND status = 'active'
+		SELECT COALESCE(SUM(quantity), 0)::int FROM product_cart_items
+		WHERE product_id = $1
 	`, productID).Scan(&reserved); err != nil {
 		return fmt.Errorf("calcular reservado del producto %d: %w", productID, err)
 	}

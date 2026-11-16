@@ -77,7 +77,7 @@ func TestProductCartAddResponseShapeAndAuth(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.LineTotalCOP != 3000 || got.ProductID != 3 || got.ExpiresAt != "1970-01-01T00:00:00Z" {
+	if got.LineTotalCOP != 3000 || got.ProductID != 3 {
 		t.Errorf("respuesta: %+v", got)
 	}
 

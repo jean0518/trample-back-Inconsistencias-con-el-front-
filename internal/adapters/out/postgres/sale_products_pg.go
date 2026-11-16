@@ -9,7 +9,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"trample-back/internal/domain/product"
-	"trample-back/internal/domain/reservation"
 	"trample-back/internal/domain/sale"
 )
 
@@ -141,19 +140,22 @@ func (r *SaleRepository) loadProductItems(ctx context.Context, s *sale.Sale) err
 // la versión para efectivo/transferencia y recogida, donde todavía no se cobró
 // nada y es mejor fallar que vender algo ya no apartado.
 func confirmProductReservationsStrictTx(ctx context.Context, tx pgx.Tx, userID string, ids []int64, logStatus string) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	if err := lockProductsOfReservationsTx(ctx, tx, ids); err != nil {
 		return err
 	}
 	tag, err := tx.Exec(ctx, `
-		UPDATE product_reservations SET status = 'confirmed'
-		 WHERE user_id = $1 AND id = ANY($2) AND status = 'active'`, userID, ids)
+		DELETE FROM product_cart_items
+		 WHERE user_id = $1 AND id = ANY($2)`, userID, ids)
 	if err != nil {
-		return fmt.Errorf("confirmar reservas de productos: %w", err)
+		return fmt.Errorf("consumir productos del carrito: %w", err)
 	}
 	if int(tag.RowsAffected()) != len(ids) {
 		return product.ErrNotFound
 	}
-	return logProductReservationsTx(ctx, tx, ids, nil, logStatus, "")
+	return nil
 }
 
 // confirmProductReservationsTx confirma las reservas que sostenían un pago ya
@@ -167,93 +169,47 @@ func confirmProductReservationsTx(ctx context.Context, tx pgx.Tx, ids []int64) (
 	if err := lockProductsOfReservationsTx(ctx, tx, ids); err != nil {
 		return false, err
 	}
-	confirmed, err := updateProductReservationsTx(ctx, tx, ids, "confirmed")
+	rows, err := tx.Query(ctx, `
+		DELETE FROM product_cart_items WHERE id = ANY($1) RETURNING id
+	`, ids)
 	if err != nil {
-		return false, fmt.Errorf("confirmar reservas de productos del pago: %w", err)
+		return false, fmt.Errorf("consumir productos del carrito: %w", err)
 	}
-	if err := logProductReservationsTx(ctx, tx, confirmed, nil, reservation.LogSold, ""); err != nil {
+	defer rows.Close()
+	deleted := 0
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return false, err
+		}
+		deleted++
+	}
+	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	return len(confirmed) < len(ids), nil
+	return deleted < len(ids), nil
 }
 
 // releaseProductReservationsTx libera las reservas de producto y deja el
 // historial 'returned' con su motivo. Es idempotente: solo toca las que siguen
 // activas.
 func releaseProductReservationsTx(ctx context.Context, tx pgx.Tx, ids []int64, reason string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	released, err := updateProductReservationsTx(ctx, tx, ids, "released")
-	if err != nil {
-		return fmt.Errorf("liberar reservas de productos: %w", err)
-	}
-	return logProductReservationsTx(ctx, tx, released, nil, reservation.LogReturned, reason)
-}
-
-// updateProductReservationsTx pasa las reservas activas de `ids` al estado
-// indicado y devuelve las que cambió.
-func updateProductReservationsTx(ctx context.Context, tx pgx.Tx, ids []int64, status string) ([]int64, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	rows, err := tx.Query(ctx, `
-		UPDATE product_reservations SET status = $2
-		 WHERE id = ANY($1) AND status = 'active'
-		RETURNING id`, ids, status)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var changed []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		changed = append(changed, id)
-	}
-	return changed, rows.Err()
-}
-
-// logProductReservationsTx registra un evento del historial para cada reserva de
-// producto de `ids`, con los datos del cliente y del producto en ese momento.
-// `quantity` nil usa la cantidad actual de cada reserva (vender, devolver todo);
-// con valor, es la cantidad del evento (sumar o quitar unidades).
-func logProductReservationsTx(ctx context.Context, tx pgx.Tx, ids []int64, quantity *int, status, reason string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO product_reservation_logs
-			(reservation_id, user_id, customer_name, customer_email,
-			 product_id, title, quantity, price_cop, status, return_reason)
-		SELECT pr.id, pr.user_id,
-		       TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')), COALESCE(u.email, ''),
-		       p.id, p.title, COALESCE($2::int, pr.quantity), p.price_cop, $3, NULLIF($4, '')
-		FROM product_reservations pr
-		JOIN products p ON p.id = pr.product_id
-		LEFT JOIN users u ON u.id = pr.user_id
-		WHERE pr.id = ANY($1)`, ids, quantity, status, reason); err != nil {
-		return fmt.Errorf("registrar historial de reservas de productos: %w", err)
-	}
 	return nil
 }
 
-// logSaleProductReservationsTx registra un evento para las reservas de producto
+// logSaleProductReservationsTx registra un evento para las líneas de producto
 // que sostienen un pedido: 'sold' al cobrar y 'returned' al cancelar.
 func logSaleProductReservationsTx(ctx context.Context, tx pgx.Tx, saleID int64, status, reason string) error {
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO product_reservation_logs
 			(reservation_id, user_id, customer_name, customer_email,
 			 product_id, title, quantity, price_cop, status, return_reason)
-		SELECT pr.id, pr.user_id,
+		SELECT spi.id, s.user_id,
 		       TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')), COALESCE(u.email, ''),
-		       p.id, p.title, pr.quantity, p.price_cop, $2, NULLIF($3, '')
+		       COALESCE(spi.product_id, 0), spi.title, spi.quantity, spi.price_cop, $2, NULLIF($3, '')
 		FROM sales s
-		JOIN product_reservations pr ON pr.id = ANY(s.product_reservation_ids)
-		JOIN products p ON p.id = pr.product_id
-		LEFT JOIN users u ON u.id = pr.user_id
+		JOIN sale_product_items spi ON spi.sale_id = s.id
+		LEFT JOIN users u ON u.id = s.user_id
 		WHERE s.id = $1
 	`, saleID, status, reason); err != nil {
 		return fmt.Errorf("registrar historial de productos del pedido %d: %w", saleID, err)
@@ -271,7 +227,7 @@ func lockProductsOfReservationsTx(ctx context.Context, tx pgx.Tx, ids []int64) e
 	}
 	rows, err := tx.Query(ctx, `
 		SELECT id FROM products
-		 WHERE id IN (SELECT product_id FROM product_reservations WHERE id = ANY($1))
+		 WHERE id IN (SELECT product_id FROM product_cart_items WHERE id = ANY($1))
 		 ORDER BY id
 		   FOR UPDATE`, ids)
 	if err != nil {

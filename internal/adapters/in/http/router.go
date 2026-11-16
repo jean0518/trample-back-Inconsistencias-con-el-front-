@@ -165,7 +165,7 @@ func NewRouter(h Handlers) http.Handler {
 		r.Delete("/{id}", h.Listings.Delete)
 	})
 
-	// Cart — stock temporal de 5 minutos al agregar al carrito
+	// Cart — carrito persistente; no aparta stock ni vence
 	r.Route("/cart", func(r chi.Router) {
 		r.Use(h.AuthMiddleware.RequireAuth)
 		r.Get("/", h.Cart.GetCart)
@@ -173,8 +173,8 @@ func NewRouter(h Handlers) http.Handler {
 		r.Patch("/{id}", h.Cart.UpdateCartItem)
 		r.Delete("/{id}", h.Cart.RemoveFromCart)
 
-		// Carrito de productos: mismas reglas de reserva (5 min), rutas aparte
-		// para no tocar el contrato del carrito de cartas.
+		// Carrito de productos: mismas reglas (persistente, sin reserva), rutas
+		// aparte para no tocar el contrato del carrito de cartas.
 		r.Get("/products", h.ProductCart.List)
 		r.Post("/products", h.ProductCart.Add)
 		r.Patch("/products/{id}", h.ProductCart.UpdateQuantity)

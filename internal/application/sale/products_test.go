@@ -52,7 +52,7 @@ func (f *fakeProductReservations) ReleaseExpired(context.Context) (int64, error)
 func productReservation(id, productID int64, title string, priceCOP int64, qty int) product.Reservation {
 	return product.Reservation{
 		ID: id, UserID: testUser, ProductID: productID, Title: title,
-		PriceCOP: priceCOP, Quantity: qty, ExpiresAt: time.Now().Add(5 * time.Minute),
+		PriceCOP: priceCOP, Quantity: qty, MaxQuantity: qty, ExpiresAt: time.Now().Add(5 * time.Minute),
 	}
 }
 
@@ -192,23 +192,23 @@ func TestCreateCheckout_MixtoRetieneAmbosStocks(t *testing.T) {
 	if len(result.Checkout.ProductItems) != 1 || len(result.Checkout.ProductReservationIDs) != 1 {
 		t.Errorf("snapshot de productos: %+v", result.Checkout)
 	}
-	if len(products.extended) != 1 || products.extended[0].minutes != 30+paymentGraceMinutes {
-		t.Errorf("debía extender la reserva del producto a 30+gracia: %+v", products.extended)
+	if len(products.extended) != 0 {
+		t.Errorf("el carrito no debe apartar stock de productos: %+v", products.extended)
 	}
 	if len(sales.sales) != 0 || len(gateway.requests) != 1 {
 		t.Errorf("el checkout no crea venta: ventas=%d", len(sales.sales))
 	}
 }
 
-func TestCreateCheckout_ReservaDeProductoVencidaAlRetener(t *testing.T) {
+func TestCreateCheckout_RechazaProductoSinStock(t *testing.T) {
 	uc, _, _, _ := newCheckoutFixture()
 	products := newProducts()
-	products.extendErr = product.ErrNotFound
+	products.list[0].MaxQuantity = 0
 	uc.WithProducts(products)
 
 	input := onlineInput()
-	input.ProductReservationIDs = []int64{11}
-	if _, err := uc.Execute(context.Background(), input, []int64{1}); !errors.Is(err, sale.ErrReservationExpired) {
+	input.ProductReservationIDs = []int64{10}
+	if _, err := uc.Execute(context.Background(), input, []int64{1}); !errors.Is(err, sale.ErrInsufficientStock) {
 		t.Errorf("err = %v", err)
 	}
 }

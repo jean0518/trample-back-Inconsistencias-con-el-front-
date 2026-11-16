@@ -73,16 +73,10 @@ func (r *ReservationRepository) FindListingForReserve(ctx context.Context, cardI
 		query += ` AND LOWER(cv.variant_name) = LOWER($3)`
 		args = append(args, variantName)
 	}
-	// Primero los listings que todavía tienen unidades sin reservar y, entre ellos,
-	// el de más stock (criterio estable: sumar otra unidad cae en la misma línea
-	// del carrito). Si el de más stock ya está reservado por completo, se usa otro
-	// de la misma carta e idioma en vez de responder "stock insuficiente".
+	// Se elige el listing con más stock físico. El carrito no aparta unidades,
+	// así que el stock de los demás clientes no condiciona la elección.
 	query += `
-		ORDER BY (il.quantity - COALESCE((
-		              SELECT SUM(cr.quantity) FROM cart_reservations cr
-		              WHERE cr.listing_id = il.id AND cr.status = 'active'
-		          ), 0)) > 0 DESC,
-		         il.quantity DESC, il.id ASC
+		ORDER BY il.quantity DESC, il.id ASC
 		LIMIT 1
 	`
 	row := r.db.QueryRow(ctx, query, args...)
@@ -106,25 +100,13 @@ func (r *ReservationRepository) FindListingForReserve(ctx context.Context, cardI
 	}, nil
 }
 
-// listingReserved suma las unidades de un listing concreto que están
-// reservadas activamente (cualquier usuario) para calcular el stock
-// realmente comprable de esa variante+idioma dentro de la transacción.
-func listingReserved(ctx context.Context, tx pgx.Tx, listingID int64) (int, error) {
-	var reserved int
-	err := tx.QueryRow(ctx, `
-		SELECT COALESCE(SUM(cr.quantity), 0)
-		FROM cart_reservations cr
-		WHERE cr.listing_id = $1 AND cr.status = 'active'
-	`, listingID).Scan(&reserved)
-	if err != nil {
-		return 0, err
-	}
-	return reserved, nil
-}
-
-// Reserve registra (o incrementa) la reserva activa del usuario en una
-// transacción atómica de 5 minutos. NO descuenta el inventario: la carta se
-// consume del listing solo al confirmarse la venta.
+// Reserve agrega (o incrementa) una carta en el carrito persistente del
+// usuario. El carrito no aparta stock: solo se comprueba que quepa en el
+// inventario físico del listing. Si la cantidad total de la línea supera el
+// stock disponible, devuelve reservation.ErrInsufficientStock.
+//
+// `durationMinutes` se conserva por compatibilidad de la interfaz, pero ya no
+// se usa: el carrito no vence.
 func (r *ReservationRepository) Reserve(ctx context.Context, input reservation.ReserveInput, durationMinutes int) (reservation.Reservation, error) {
 	info, err := r.FindListingForReserve(ctx, input.CardID, input.Language, input.VariantName)
 	if err != nil {
@@ -137,11 +119,9 @@ func (r *ReservationRepository) Reserve(ctx context.Context, input reservation.R
 	}
 	defer tx.Rollback(ctx)
 
-	// Stock realmente comprable del listing específico (variante+idioma):
-	// unidades del listing menos las reservas activas de cualquier usuario
-	// para ese mismo listing. La cláusula FOR UPDATE bloquea la fila para
-	// serializar reservas concurrentes y evitar que dos clientes reserven la
-	// última unidad al mismo tiempo.
+	// La fila se bloquea para serializar dos "agregar" simultáneos del mismo
+	// usuario/listing y para leer un stock estable. No se resta nada de otros
+	// carritos: el stock solo baja cuando se aprueba un pago.
 	var totalStock int
 	if err := tx.QueryRow(ctx, `
 		SELECT COALESCE(il.quantity, 0)::int
@@ -152,59 +132,38 @@ func (r *ReservationRepository) Reserve(ctx context.Context, input reservation.R
 		return reservation.Reservation{}, fmt.Errorf("calcular stock del listing: %w", err)
 	}
 
-	reserved, err := listingReserved(ctx, tx, info.ListingID)
-	if err != nil {
-		return reservation.Reservation{}, fmt.Errorf("calcular reservado del listing: %w", err)
+	var current int
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(quantity, 0)::int
+		FROM cart_items
+		WHERE user_id = $1 AND listing_id = $2
+		FOR UPDATE
+	`, input.UserID, info.ListingID).Scan(&current); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return reservation.Reservation{}, fmt.Errorf("leer línea del carrito: %w", err)
 	}
-	available := totalStock - reserved
-	if input.Quantity <= 0 || available < input.Quantity {
+
+	if input.Quantity <= 0 || current+input.Quantity > totalStock {
 		return reservation.Reservation{}, reservation.ErrInsufficientStock
 	}
 
-	expiresAt := time.Now().Add(time.Duration(durationMinutes) * time.Minute)
-
-	// Upsert atómico: si el usuario ya tiene una reserva activa para este
-	// listing, se incrementa la cantidad y se renueva la ventana de 5 minutos
-	// minutos (gracias al índice único parcial 005). Así el carrito muestra
-	// una sola línea por carta+idioma y no se puede exceder el stock real.
+	// Upsert atómico: una sola línea por usuario+listing. El carrito no tiene
+	// fecha de vencimiento ni estado de reserva.
 	var res reservation.Reservation
 	err = tx.QueryRow(ctx, `
-		INSERT INTO cart_reservations (user_id, listing_id, quantity, expires_at, status)
-		VALUES ($1, $2, $3, $4, 'active')
-		ON CONFLICT (user_id, listing_id) WHERE status = 'active'
-		DO UPDATE SET quantity = cart_reservations.quantity + EXCLUDED.quantity,
-		              expires_at = GREATEST(cart_reservations.expires_at, EXCLUDED.expires_at)
-		RETURNING id, listing_id, quantity, expires_at
-	`, input.UserID, info.ListingID, input.Quantity, expiresAt).Scan(
-		&res.ID, &res.ListingID, &res.Quantity, &res.ExpiresAt,
+		INSERT INTO cart_items (user_id, listing_id, quantity)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (user_id, listing_id)
+		DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity,
+		              updated_at = now()
+		RETURNING id, listing_id, quantity
+	`, input.UserID, info.ListingID, input.Quantity).Scan(
+		&res.ID, &res.ListingID, &res.Quantity,
 	)
 	if err != nil {
-		return reservation.Reservation{}, fmt.Errorf("crear/incrementar reserva: %w", err)
+		return reservation.Reservation{}, fmt.Errorf("agregar al carrito: %w", err)
 	}
-	// GREATEST: si la línea ya sostiene un pago en curso, su retención (30 min) es
-	// más larga que la del carrito (5 min) y sumar una unidad no debe acortarla.
 	// Si cambió la cantidad, el pago abierto ya no corresponde al carrito.
 	if err := closeCheckoutsHoldingTx(ctx, tx, res.ID); err != nil {
-		return reservation.Reservation{}, err
-	}
-
-	// El inventario NO se descuenta aquí: la carta se consume al confirmarse
-	// la venta (SaleRepository.Create). Mientras la reserva esté activa, ese
-	// stock queda "apartado" y no lo puede reservar otro cliente.
-
-	// Historico: la carta pasó a reservada (active).
-	if err := logReservation(ctx, tx, reservation.ReservationLog{
-		ReservationID: res.ID,
-		UserID:        input.UserID,
-		CardID:        info.CardID,
-		CardName:      info.CardName,
-		VariantName:   info.VariantName,
-		Language:      info.Language,
-		Quantity:      input.Quantity,
-		PriceUSD:      info.PriceUSD,
-		PriceCOP:      info.PriceCOP,
-		Status:        reservation.LogReserved,
-	}); err != nil {
 		return reservation.Reservation{}, err
 	}
 
@@ -212,8 +171,7 @@ func (r *ReservationRepository) Reserve(ctx context.Context, input reservation.R
 		return reservation.Reservation{}, err
 	}
 
-	// reserved incluía lo que esta línea tenía antes del upsert.
-	res.MaxQuantity = totalStock - reserved - input.Quantity + res.Quantity
+	res.MaxQuantity = totalStock
 	res.CardID = info.CardID
 	res.CardName = info.CardName
 	res.VariantName = info.VariantName
@@ -224,18 +182,16 @@ func (r *ReservationRepository) Reserve(ctx context.Context, input reservation.R
 	return res, nil
 }
 
-// maxQuantitySQL calcula, para la reserva `cr`, hasta cuántas unidades puede
-// llegar: el stock del listing (0 si no está activo) menos lo que reservan los
-// demás. Es el max_quantity del ítem del carrito.
+// maxQuantitySQL es el tope del selector: el stock físico del listing (0 si no
+// está activo). No descuenta lo que haya en otros carritos porque esas líneas
+// no apartan stock.
 const maxQuantitySQL = `GREATEST(
-		       CASE WHEN il.status = 'active' THEN il.quantity ELSE 0 END
-		       - COALESCE((SELECT SUM(o.quantity) FROM cart_reservations o
-		                   WHERE o.listing_id = il.id AND o.status = 'active' AND o.id <> cr.id), 0),
+		       CASE WHEN il.status = 'active' THEN il.quantity ELSE 0 END,
 		       0)::int`
 
 func (r *ReservationRepository) ListActiveByUser(ctx context.Context, userID string) ([]reservation.Reservation, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT cr.id, cr.listing_id, cr.quantity, cr.expires_at,
+		SELECT cr.id, cr.listing_id, cr.quantity, to_timestamp(0),
 		       c.id, c.name, lcv.variant_name, cr.listing_id,
 		       il.language, il.price_usd, il.price_cop, `+maxQuantitySQL+`,
 		       COALESCE(
@@ -243,11 +199,11 @@ func (r *ReservationRepository) ListActiveByUser(ctx context.Context, userID str
 		           (SELECT ci.small_url FROM card_images ci WHERE ci.card_id = c.id AND ci.small_url <> '' LIMIT 1),
 		           ''
 		       )
-		FROM cart_reservations cr
+		FROM cart_items cr
 		JOIN inventory_listings il ON il.id = cr.listing_id
 		JOIN card_variants lcv ON lcv.id = il.variant_id
 		JOIN cards c ON c.id = lcv.card_id
-		WHERE cr.user_id = $1 AND cr.status = 'active' AND cr.expires_at > now()
+		WHERE cr.user_id = $1
 		ORDER BY cr.created_at DESC
 	`, userID)
 	if err != nil {
@@ -273,7 +229,7 @@ func (r *ReservationRepository) ListActiveByUser(ctx context.Context, userID str
 
 func (r *ReservationRepository) ListActiveByUserAndIDs(ctx context.Context, userID string, ids []int64) ([]reservation.Reservation, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT cr.id, cr.listing_id, cr.quantity, cr.expires_at,
+		SELECT cr.id, cr.listing_id, cr.quantity, to_timestamp(0),
 		       c.id, c.name, lcv.variant_name, cr.listing_id,
 		       il.language, il.price_usd, il.price_cop, `+maxQuantitySQL+`,
 		       COALESCE(
@@ -281,11 +237,11 @@ func (r *ReservationRepository) ListActiveByUserAndIDs(ctx context.Context, user
 		           (SELECT ci.small_url FROM card_images ci WHERE ci.card_id = c.id AND ci.small_url <> '' LIMIT 1),
 		           ''
 		       )
-		FROM cart_reservations cr
+		FROM cart_items cr
 		JOIN inventory_listings il ON il.id = cr.listing_id
 		JOIN card_variants lcv ON lcv.id = il.variant_id
 		JOIN cards c ON c.id = lcv.card_id
-		WHERE cr.user_id = $1 AND cr.status = 'active' AND cr.expires_at > now() AND cr.id = ANY($2)
+		WHERE cr.user_id = $1 AND cr.id = ANY($2)
 		ORDER BY cr.created_at DESC
 	`, userID, ids)
 	if err != nil {
@@ -322,100 +278,40 @@ func (r *ReservationRepository) Confirm(ctx context.Context, userID string, ids 
 	return tx.Commit(ctx)
 }
 
-// confirmReservationsStrictTx confirma TODAS las reservas del usuario indicadas y
-// registra el evento de historial indicado: 'reservada' mientras la recogida
-// sigue pendiente de pago y 'sold' cuando la venta ya está cobrada. Si alguna ya
-// no está activa devuelve reservation.ErrNotFound sin tocar ninguna. Lo
-// comparten Confirm y el registro de ventas, para que la confirmación y la venta
-// ocurran en la misma transacción.
+// confirmReservationsStrictTx consume las líneas del carrito que se están
+// vendiendo. Si alguna ya no existe (el cliente la quitó o cambió el carrito)
+// devuelve reservation.ErrNotFound y la transacción completa hace rollback.
 func confirmReservationsStrictTx(ctx context.Context, tx pgx.Tx, userID string, ids []int64, logStatus string) error {
-	rows, err := tx.Query(ctx, `
-		SELECT cr.id, cr.quantity,
-		       c.id, c.name, cv.variant_name, il.language, il.price_usd, il.price_cop
-		FROM cart_reservations cr
-		JOIN inventory_listings il ON il.id = cr.listing_id
-		JOIN card_variants cv ON cv.id = il.variant_id
-		JOIN cards c ON c.id = cv.card_id
-		WHERE cr.user_id = $1 AND cr.id = ANY($2) AND cr.status = 'active'
-		FOR UPDATE
+	if len(ids) == 0 {
+		return nil
+	}
+	tag, err := tx.Exec(ctx, `
+		DELETE FROM cart_items WHERE user_id = $1 AND id = ANY($2)
 	`, userID, ids)
 	if err != nil {
-		return fmt.Errorf("buscar reservas a confirmar: %w", err)
+		return fmt.Errorf("consumir líneas del carrito: %w", err)
 	}
-
-	type confirmed struct {
-		id       int64
-		quantity int
-		details  reservation.Reservation
-	}
-	var items []confirmed
-	for rows.Next() {
-		var it confirmed
-		if err := rows.Scan(&it.id, &it.quantity,
-			&it.details.CardID, &it.details.CardName, &it.details.VariantName,
-			&it.details.Language, &it.details.PriceUSD, &it.details.PriceCOP); err != nil {
-			rows.Close()
-			return fmt.Errorf("escanear reserva a confirmar: %w", err)
-		}
-		items = append(items, it)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	// Debemos confirmar TODAS las reservas solicitadas; si alguna expiró o
-	// ya no está activa en este instante, no se devuelve en la consulta y el
-	// recuento no coincide -> se considera un fallo de confirmación.
-	if len(items) != len(ids) {
+	if int(tag.RowsAffected()) != len(ids) {
 		return reservation.ErrNotFound
 	}
-
-	for _, it := range items {
-		if _, err := tx.Exec(ctx, `
-			UPDATE cart_reservations SET status = 'confirmed' WHERE id = $1
-		`, it.id); err != nil {
-			return fmt.Errorf("confirmar reserva: %w", err)
-		}
-		// Historico: o sigue reservada (recogida pendiente de pago) o ya se
-		// vendió (cobro en el acto / pago aprobado).
-		if err := logReservation(ctx, tx, reservation.ReservationLog{
-			ReservationID: it.id,
-			UserID:        userID,
-			CardID:        it.details.CardID,
-			CardName:      it.details.CardName,
-			VariantName:   it.details.VariantName,
-			Language:      it.details.Language,
-			Quantity:      it.quantity,
-			PriceUSD:      it.details.PriceUSD,
-			PriceCOP:      it.details.PriceCOP,
-			Status:        logStatus,
-		}); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
-// ExtendExpiry renueva la ventana de las reservas activas indicadas a
-// `minutes` a partir de ahora. Es el mecanismo con el que la retención de 5
-// minutos del carrito se convierte en la de 30 minutos cuando el cliente pasa
-// al pago con Bold: si alguna de las reservas ya no está activa devuelve
-// reservation.ErrNotFound.
+// ExtendExpiry ya no modifica el carrito: las líneas no vencen. Se conserva
+// para la interfaz y solo verifica que sigan existiendo, devolviendo
+// reservation.ErrNotFound si alguna se quitó entre la lectura y el pago.
 func (r *ReservationRepository) ExtendExpiry(ctx context.Context, userID string, ids []int64, minutes int) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	tag, err := r.db.Exec(ctx, `
-		UPDATE cart_reservations
-		SET expires_at = now() + make_interval(mins => $3)
-		WHERE user_id = $1 AND id = ANY($2) AND status = 'active'
-	`, userID, ids, minutes)
-	if err != nil {
-		return fmt.Errorf("extender reservas: %w", err)
+	var active int
+	if err := r.db.QueryRow(ctx, `
+		SELECT count(*)::int FROM cart_items
+		WHERE user_id = $1 AND id = ANY($2)
+	`, userID, ids).Scan(&active); err != nil {
+		return fmt.Errorf("verificar líneas del carrito: %w", err)
 	}
-	if int(tag.RowsAffected()) != len(ids) {
+	if active != len(ids) {
 		return reservation.ErrNotFound
 	}
 	return nil
@@ -428,116 +324,36 @@ func (r *ReservationRepository) Remove(ctx context.Context, userID string, id in
 	}
 	defer tx.Rollback(ctx)
 
-	var quantity int
-	var details reservation.Reservation
-	err = tx.QueryRow(ctx, `
-		SELECT cr.quantity,
-		       c.id, c.name, cv.variant_name, il.language, il.price_usd, il.price_cop
-		FROM cart_reservations cr
-		JOIN inventory_listings il ON il.id = cr.listing_id
-		JOIN card_variants cv ON cv.id = il.variant_id
-		JOIN cards c ON c.id = cv.card_id
-		WHERE cr.id = $1 AND cr.user_id = $2 AND cr.status = 'active'
-		FOR UPDATE
-	`, id, userID).Scan(
-		&quantity,
-		&details.CardID, &details.CardName, &details.VariantName, &details.Language,
-		&details.PriceUSD, &details.PriceCOP,
-	)
+	tag, err := tx.Exec(ctx, `
+		DELETE FROM cart_items WHERE id = $1 AND user_id = $2
+	`, id, userID)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return reservation.ErrNotFound
-		}
-		return fmt.Errorf("buscar reserva para liberar: %w", err)
+		return fmt.Errorf("quitar carta del carrito: %w", err)
 	}
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE cart_reservations SET status = 'released' WHERE id = $1
-	`, id); err != nil {
-		return fmt.Errorf("liberar reserva: %w", err)
+	if tag.RowsAffected() == 0 {
+		return reservation.ErrNotFound
 	}
 	// Quitar una carta cambia el total: el pago abierto que la incluía ya no
 	// corresponde al carrito y no debe poder cobrarse con el monto anterior.
 	if err := closeCheckoutsHoldingTx(ctx, tx, id); err != nil {
 		return err
 	}
-
-	// El inventario no se restaura: nunca se descontó al reservar (la carta
-	// se consume solo al confirmarse la venta).
-
-	// Historico: la reserva se devolvió (quedó disponible para otros clientes).
-	if err := logReservation(ctx, tx, reservation.ReservationLog{
-		ReservationID: id,
-		UserID:        userID,
-		CardID:        details.CardID,
-		CardName:      details.CardName,
-		VariantName:   details.VariantName,
-		Language:      details.Language,
-		Quantity:      quantity,
-		PriceUSD:      details.PriceUSD,
-		PriceCOP:      details.PriceCOP,
-		Status:        reservation.LogReturned,
-		ReturnReason:  reservation.ReturnRemoved,
-	}); err != nil {
-		return err
-	}
-
 	return tx.Commit(ctx)
 }
 
-// ReleaseActiveByID libera una reserva activa sin importar el usuario. Es la
-// acción del panel admin para quitar una reserva que quedó atascada en el
-// carrito. Registrar el evento en el historial deja rastro de quién la tenía y
-// cuándo se liberó; también cierra cualquier pago abierto que la retuviera.
+// ReleaseActiveByID quita una línea del carrito sin importar el usuario. Es la
+// acción del panel admin para destrabar una línea atascada y cierra cualquier
+// pago abierto que la retuviera.
 func (r *ReservationRepository) ReleaseActiveByID(ctx context.Context, id int64) error {
 	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
-		var (
-			quantity int
-			details  reservation.Reservation
-		)
-		err := tx.QueryRow(ctx, `
-			SELECT cr.quantity, cr.user_id,
-			       c.id, c.name, cv.variant_name, il.language, il.price_usd, il.price_cop
-			FROM cart_reservations cr
-			JOIN inventory_listings il ON il.id = cr.listing_id
-			JOIN card_variants cv ON cv.id = il.variant_id
-			JOIN cards c ON c.id = cv.card_id
-			WHERE cr.id = $1 AND cr.status = 'active'
-			FOR UPDATE
-		`, id).Scan(
-			&quantity, &details.UserID,
-			&details.CardID, &details.CardName, &details.VariantName, &details.Language,
-			&details.PriceUSD, &details.PriceCOP,
-		)
-		if errors.Is(err, pgx.ErrNoRows) {
+		tag, err := tx.Exec(ctx, `DELETE FROM cart_items WHERE id = $1`, id)
+		if err != nil {
+			return fmt.Errorf("quitar línea del carrito: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
 			return reservation.ErrNotFound
 		}
-		if err != nil {
-			return fmt.Errorf("buscar reserva a liberar: %w", err)
-		}
-
-		if _, err := tx.Exec(ctx,
-			`UPDATE cart_reservations SET status = 'released' WHERE id = $1`,
-			id,
-		); err != nil {
-			return fmt.Errorf("liberar reserva: %w", err)
-		}
-		if err := closeCheckoutsHoldingTx(ctx, tx, id); err != nil {
-			return err
-		}
-		return logReservation(ctx, tx, reservation.ReservationLog{
-			ReservationID: id,
-			UserID:        details.UserID,
-			CardID:        details.CardID,
-			CardName:      details.CardName,
-			VariantName:   details.VariantName,
-			Language:      details.Language,
-			Quantity:      quantity,
-			PriceUSD:      details.PriceUSD,
-			PriceCOP:      details.PriceCOP,
-			Status:        reservation.LogReturned,
-			ReturnReason:  reservation.ReturnRemoved,
-		})
+		return closeCheckoutsHoldingTx(ctx, tx, id)
 	})
 }
 
@@ -558,8 +374,8 @@ func (r *ReservationRepository) UpdateQuantity(ctx context.Context, userID strin
 
 	var listingID int64
 	err = tx.QueryRow(ctx, `
-		SELECT listing_id FROM cart_reservations
-		WHERE id = $1 AND user_id = $2 AND status = 'active' AND expires_at > now()
+		SELECT listing_id FROM cart_items
+		WHERE id = $1 AND user_id = $2
 	`, id, userID).Scan(&listingID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -582,18 +398,18 @@ func (r *ReservationRepository) UpdateQuantity(ctx context.Context, userID strin
 	// del listing pudo venderse, quitarse o vencer.
 	var res reservation.Reservation
 	err = tx.QueryRow(ctx, `
-		SELECT cr.id, cr.listing_id, cr.quantity, cr.expires_at,
+		SELECT cr.id, cr.listing_id, cr.quantity, to_timestamp(0),
 		       c.id, c.name, cv.variant_name, il.language, il.price_usd, il.price_cop,
 		       COALESCE(
 		           (SELECT vi.small_url FROM card_images vi WHERE vi.variant_id = cv.id AND vi.small_url <> '' LIMIT 1),
 		           (SELECT ci.small_url FROM card_images ci WHERE ci.card_id = c.id AND ci.small_url <> '' LIMIT 1),
 		           ''
 		       )
-		FROM cart_reservations cr
+		FROM cart_items cr
 		JOIN inventory_listings il ON il.id = cr.listing_id
 		JOIN card_variants cv ON cv.id = il.variant_id
 		JOIN cards c ON c.id = cv.card_id
-		WHERE cr.id = $1 AND cr.user_id = $2 AND cr.status = 'active' AND cr.expires_at > now()
+		WHERE cr.id = $1 AND cr.user_id = $2
 		FOR UPDATE OF cr
 	`, id, userID).Scan(
 		&res.ID, &res.ListingID, &res.Quantity, &res.ExpiresAt,
@@ -621,56 +437,25 @@ func (r *ReservationRepository) UpdateQuantity(ctx context.Context, userID strin
 		return reservation.Reservation{}, reservation.ErrCheckoutInProgress
 	}
 
-	// Lo que esta línea ya aparta cuenta como disponible para ella: pasar de 2
-	// a 3 necesita 1 libre, no 3.
-	var reservedByOthers int
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(SUM(quantity), 0)::int FROM cart_reservations
-		WHERE listing_id = $1 AND status = 'active' AND id <> $2
-	`, listingID, id).Scan(&reservedByOthers); err != nil {
-		return reservation.Reservation{}, fmt.Errorf("calcular reservado del listing: %w", err)
-	}
-	res.MaxQuantity = max(stock-reservedByOthers, 0)
+	res.MaxQuantity = stock
 	// Bajar siempre se permite, aunque el stock haya quedado por debajo.
 	if quantity > res.Quantity && quantity > res.MaxQuantity {
 		return reservation.Reservation{}, reservation.ErrInsufficientStock
 	}
 
-	previous := res.Quantity
-	if quantity == previous {
+	if quantity == res.Quantity {
 		return res, tx.Commit(ctx)
 	}
 
 	if _, err := tx.Exec(ctx, `
-		UPDATE cart_reservations SET quantity = $2 WHERE id = $1
+		UPDATE cart_items SET quantity = $2, updated_at = now() WHERE id = $1
 	`, id, quantity); err != nil {
-		return reservation.Reservation{}, fmt.Errorf("actualizar cantidad de la reserva: %w", err)
+		return reservation.Reservation{}, fmt.Errorf("actualizar cantidad del carrito: %w", err)
 	}
 	res.Quantity = quantity
 	// Un checkout abierto ya vencido sigue apuntando a la línea con el monto
 	// viejo; se cierra igual que al agregar o quitar.
 	if err := closeCheckoutsHoldingTx(ctx, tx, id); err != nil {
-		return reservation.Reservation{}, err
-	}
-
-	// Historico: la diferencia se reservó (subió) o se devolvió (bajó).
-	status, delta, reason := reservation.LogReserved, quantity-previous, ""
-	if delta < 0 {
-		status, delta, reason = reservation.LogReturned, -delta, reservation.ReturnRemoved
-	}
-	if err := logReservation(ctx, tx, reservation.ReservationLog{
-		ReservationID: id,
-		UserID:        userID,
-		CardID:        res.CardID,
-		CardName:      res.CardName,
-		VariantName:   res.VariantName,
-		Language:      res.Language,
-		Quantity:      delta,
-		PriceUSD:      res.PriceUSD,
-		PriceCOP:      res.PriceCOP,
-		Status:        status,
-		ReturnReason:  reason,
-	}); err != nil {
 		return reservation.Reservation{}, err
 	}
 
@@ -680,76 +465,10 @@ func (r *ReservationRepository) UpdateQuantity(ctx context.Context, userID strin
 	return res, nil
 }
 
+// ReleaseExpired no hace nada: el carrito no vence (RN-CAR-05). Se mantiene
+// para la interfaz y por compatibilidad con los jobs antiguos.
 func (r *ReservationRepository) ReleaseExpired(ctx context.Context) (int64, error) {
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-
-	rows, err := tx.Query(ctx, `
-		SELECT cr.id, cr.listing_id, cr.quantity, cr.user_id,
-		       c.id, c.name, cv.variant_name, il.language, il.price_usd, il.price_cop
-		FROM cart_reservations cr
-		JOIN inventory_listings il ON il.id = cr.listing_id
-		JOIN card_variants cv ON cv.id = il.variant_id
-		JOIN cards c ON c.id = cv.card_id
-		WHERE cr.status = 'active' AND cr.expires_at <= now()
-		FOR UPDATE
-	`)
-	if err != nil {
-		return 0, fmt.Errorf("buscar reservas expiradas: %w", err)
-	}
-
-	type expired struct {
-		id        int64
-		listingID int64
-		quantity  int
-		details   reservation.Reservation
-	}
-	var exps []expired
-	for rows.Next() {
-		var e expired
-		if err := rows.Scan(&e.id, &e.listingID, &e.quantity, &e.details.UserID,
-			&e.details.CardID, &e.details.CardName, &e.details.VariantName, &e.details.Language,
-			&e.details.PriceUSD, &e.details.PriceCOP); err != nil {
-			rows.Close()
-			return 0, fmt.Errorf("escanear reserva expirada: %w", err)
-		}
-		exps = append(exps, e)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-
-	for _, e := range exps {
-		if _, err := tx.Exec(ctx, `UPDATE cart_reservations SET status = 'released' WHERE id = $1`, e.id); err != nil {
-			return 0, fmt.Errorf("marcar reserva liberada: %w", err)
-		}
-		// El inventario no se restaura: nunca se descontó al reservar.
-		// Historico: por vencimiento, la reserva vuelve a estar disponible.
-		if err := logReservation(ctx, tx, reservation.ReservationLog{
-			ReservationID: e.id,
-			UserID:        e.details.UserID,
-			CardID:        e.details.CardID,
-			CardName:      e.details.CardName,
-			VariantName:   e.details.VariantName,
-			Language:      e.details.Language,
-			Quantity:      e.quantity,
-			PriceUSD:      e.details.PriceUSD,
-			PriceCOP:      e.details.PriceCOP,
-			Status:        reservation.LogReturned,
-			ReturnReason:  reservation.ReturnExpired,
-		}); err != nil {
-			return 0, err
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-	return int64(len(exps)), nil
+	return 0, nil
 }
 
 // closeCheckoutsHoldingTx cierra los checkouts abiertos que incluyen la reserva
@@ -787,10 +506,9 @@ func logReservation(ctx context.Context, tx pgx.Tx, l reservation.ReservationLog
 	return nil
 }
 
-// reservationLogsSQL une el historial de reservas de cartas y de productos con
-// el estado actual de cada reserva: cuándo vence (si sigue activa o si está
-// apartada esperando el pago en tienda) y si la retiene un pago en línea
-// abierto.
+// reservationLogsSQL lee el historial de reservas de cartas y productos. Las
+// tablas de estado del carrito ya no existen; el plazo de recogida se resuelve
+// desde el snapshot de la venta.
 const reservationLogsSQL = `
 	SELECT 'card' AS kind, l.id, l.reservation_id, COALESCE(l.user_id::text, '') AS user_id,
 	       l.customer_name, l.customer_email,
@@ -801,16 +519,12 @@ const reservationLogsSQL = `
 	       CASE
 	           WHEN l.status = 'reservada' THEN (
 	               SELECT s.pickup_deadline FROM sales s
-	               WHERE s.status = 'pending_pickup' AND cr.id = ANY(s.reservation_ids)
+	               WHERE s.status = 'pending_pickup' AND l.reservation_id = ANY(s.reservation_ids)
 	               ORDER BY s.id DESC LIMIT 1
 	           )
-	           WHEN cr.status = 'active' THEN cr.expires_at
 	       END AS expires_at,
-	       COALESCE(cr.status = 'active' AND EXISTS (
-	           SELECT 1 FROM payment_checkouts pc
-	           WHERE pc.status = 'open' AND pc.expires_at > now() AND cr.id = ANY(pc.reservation_ids)), false) AS in_checkout
+	       false AS in_checkout
 	FROM cart_reservation_logs l
-	LEFT JOIN cart_reservations cr ON cr.id = l.reservation_id
 	UNION ALL
 	SELECT 'product', l.id, l.reservation_id, COALESCE(l.user_id::text, ''),
 	       l.customer_name, l.customer_email,
@@ -821,16 +535,12 @@ const reservationLogsSQL = `
 	       CASE
 	           WHEN l.status = 'reservada' THEN (
 	               SELECT s.pickup_deadline FROM sales s
-	               WHERE s.status = 'pending_pickup' AND pr.id = ANY(s.product_reservation_ids)
+	               WHERE s.status = 'pending_pickup' AND l.reservation_id = ANY(s.product_reservation_ids)
 	               ORDER BY s.id DESC LIMIT 1
 	           )
-	           WHEN pr.status = 'active' THEN pr.expires_at
 	       END,
-	       COALESCE(pr.status = 'active' AND EXISTS (
-	           SELECT 1 FROM payment_checkouts pc
-	           WHERE pc.status = 'open' AND pc.expires_at > now() AND pr.id = ANY(pc.product_reservation_ids)), false)
+	       false
 	FROM product_reservation_logs l
-	LEFT JOIN product_reservations pr ON pr.id = l.reservation_id
 `
 
 // ListReservationLogs devuelve el historial de reservas de cartas y productos,

@@ -194,8 +194,7 @@ func (r *DashboardRepository) BreakdownSales(ctx context.Context, from, to time.
 func (r *DashboardRepository) SealedProducts(ctx context.Context) ([]dashboard.SealedProduct, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT p.id, p.title, p.status = 'active', p.stock,
-		       COALESCE((SELECT sum(pr.quantity) FROM product_reservations pr
-		                 WHERE pr.product_id = p.id AND pr.status = 'active'), 0)::int,
+		       0::int AS reserved,
 		       p.price_cop
 		FROM products p
 		ORDER BY p.title, p.id

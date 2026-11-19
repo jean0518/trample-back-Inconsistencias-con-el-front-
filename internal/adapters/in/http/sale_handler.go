@@ -266,7 +266,7 @@ type confirmSaleRequest struct {
 	Address               string  `json:"address"`        // requerido si shipping
 	City                  string  `json:"city"`           // requerido si shipping
 	Phone                 string  `json:"phone"`          // requerido si shipping
-	PaymentMethod         string  `json:"payment_method"` // efectivo | transferencia (staff) | tienda (recogida, se paga en el local)
+	PaymentMethod         string  `json:"payment_method"` // efectivo | transferencia (staff) | tienda (recogida pagada en el local); el checkout fuerza bold
 }
 
 // confirmInputFromRequest traduce el body a la entrada del dominio. PayerEmail

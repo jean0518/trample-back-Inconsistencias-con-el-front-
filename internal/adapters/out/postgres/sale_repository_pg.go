@@ -546,6 +546,18 @@ func (r *SaleRepository) ApprovePayment(ctx context.Context, reference, paymentI
 		return sale.Sale{}, err
 	}
 
+	// Una recogida pagada en línea se da por entregada, igual que una recogida
+	// pagada en el local (MarkPickupPaid). Los estados de "pendiente de recoger"
+	// llegan con la migración de la base de datos.
+	if deliveredOnApproval(c.Fulfillment, review) {
+		if err := tx.QueryRow(ctx,
+			`UPDATE sales SET delivered_at = now() WHERE id = $1 RETURNING delivered_at`,
+			created.ID,
+		).Scan(&created.DeliveredAt); err != nil {
+			return sale.Sale{}, fmt.Errorf("marcar recogida %d como entregada: %w", created.ID, err)
+		}
+	}
+
 	if _, err := tx.Exec(ctx, `
 		UPDATE payment_checkouts
 		SET status = $2, sale_id = $3, bold_payment_id = $4, paid_at = now()
@@ -559,6 +571,13 @@ func (r *SaleRepository) ApprovePayment(ctx context.Context, reference, paymentI
 	}
 	created.JustCreated = true
 	return created, nil
+}
+
+// deliveredOnApproval dice si un pago aprobado deja el pedido como entregado:
+// solo las recogidas en tienda, y no si quedó para revisión (puede que falte el
+// producto).
+func deliveredOnApproval(f string, review bool) bool {
+	return f == sale.FulfillmentPickup && !review
 }
 
 // RejectPayment marca el checkout como fallido. No crea ninguna venta: un pago

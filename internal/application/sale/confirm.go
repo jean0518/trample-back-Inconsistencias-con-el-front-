@@ -103,8 +103,9 @@ func (uc *ConfirmSaleUseCase) Execute(ctx context.Context, input sale.ConfirmInp
 			return ConfirmResult{}, sale.ErrInvalidInput
 		}
 	case sale.PaymentStore:
-		// La recogida en tienda se paga en el local: cualquier cliente puede
-		// apartar el pedido, pero solo con entrega en tienda. El pedido nace
+		// Pagar en el local: cualquier cliente puede apartar el pedido, pero
+		// solo con entrega en tienda (una recogida también puede pagarse en
+		// línea por el checkout de Bold). El pedido nace
 		// pendiente (stock apartado) y vence a los 2 días hábiles; el staff lo
 		// marca como pagado cuando el cliente paga y lo recoge.
 		if input.Fulfillment != sale.FulfillmentPickup {

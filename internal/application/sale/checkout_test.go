@@ -234,19 +234,26 @@ func TestCreateCheckout_SinPasarelaConfigurada(t *testing.T) {
 	}
 }
 
-// La recogida en tienda se paga en el local: el checkout en línea la rechaza y no
-// guarda ninguna intención de pago.
-func TestCreateCheckout_RechazaRecogidaEnTienda(t *testing.T) {
+// La recogida en tienda también se puede pagar en línea: el checkout la acepta
+// sin dirección y no cobra envío.
+func TestCreateCheckout_AceptaRecogidaEnTiendaSinEnvio(t *testing.T) {
 	uc, _, sales, gateway := newCheckoutFixture()
 
 	input := onlineInput()
 	input.Fulfillment = sale.FulfillmentPickup
-	_, err := uc.Execute(context.Background(), input, []int64{1, 2})
-	if !errors.Is(err, sale.ErrInvalidInput) {
-		t.Fatalf("err = %v, se esperaba ErrInvalidInput", err)
+	input.Address, input.City, input.Phone = "", "", ""
+	result, err := uc.Execute(context.Background(), input, []int64{1, 2})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
 	}
-	if len(sales.checkouts) != 0 || len(gateway.requests) != 0 {
-		t.Error("se preparó un pago en línea para una recogida en tienda")
+	if result.Checkout.Fulfillment != sale.FulfillmentPickup {
+		t.Errorf("Fulfillment = %q, se esperaba pickup", result.Checkout.Fulfillment)
+	}
+	if result.Checkout.ShippingCOP != 0 {
+		t.Errorf("ShippingCOP = %d, una recogida no paga envío", result.Checkout.ShippingCOP)
+	}
+	if len(sales.checkouts) != 1 || len(gateway.requests) != 1 {
+		t.Error("no se preparó el pago en línea de la recogida")
 	}
 }
 

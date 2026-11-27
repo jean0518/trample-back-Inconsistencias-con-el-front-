@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -100,86 +101,207 @@ func (r *ReservationRepository) FindListingForReserve(ctx context.Context, cardI
 	}, nil
 }
 
+// listingForReserve es un anuncio activo desde el que se puede surtir una
+// línea del carrito.
+type listingForReserve struct {
+	id       int64
+	quantity int
+	priceUSD float64
+	priceCOP float64
+	cardID   int64
+	cardName string
+	variant  string
+	language string
+	imageURL string
+}
+
 // Reserve agrega (o incrementa) una carta en el carrito persistente del
 // usuario. El carrito no aparta stock: solo se comprueba que quepa en el
-// inventario físico del listing. Si la cantidad total de la línea supera el
-// stock disponible, devuelve reservation.ErrInsufficientStock.
+// inventario físico.
+//
+// Una misma carta, idioma y acabado puede estar repartida en varios listings de
+// dueños distintos. La cantidad pedida se reparte entre todos los listings
+// activos (del más barato al más caro) creando o incrementando una línea por
+// listing, en vez de limitarse al stock de uno solo. Si entre todos no alcanza,
+// devuelve reservation.ErrInsufficientStock y no deja cambios a medias.
 //
 // `durationMinutes` se conserva por compatibilidad de la interfaz, pero ya no
 // se usa: el carrito no vence.
 func (r *ReservationRepository) Reserve(ctx context.Context, input reservation.ReserveInput, durationMinutes int) (reservation.Reservation, error) {
-	info, err := r.FindListingForReserve(ctx, input.CardID, input.Language, input.VariantName)
-	if err != nil {
-		return reservation.Reservation{}, err
-	}
-
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return reservation.Reservation{}, err
-	}
-	defer tx.Rollback(ctx)
-
-	// La fila se bloquea para serializar dos "agregar" simultáneos del mismo
-	// usuario/listing y para leer un stock estable. No se resta nada de otros
-	// carritos: el stock solo baja cuando se aprueba un pago.
-	var totalStock int
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(il.quantity, 0)::int
-		FROM inventory_listings il
-		WHERE il.id = $1 AND il.status = 'active'
-		FOR UPDATE
-	`, info.ListingID).Scan(&totalStock); err != nil {
-		return reservation.Reservation{}, fmt.Errorf("calcular stock del listing: %w", err)
-	}
-
-	var current int
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(quantity, 0)::int
-		FROM cart_items
-		WHERE user_id = $1 AND listing_id = $2
-		FOR UPDATE
-	`, input.UserID, info.ListingID).Scan(&current); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return reservation.Reservation{}, fmt.Errorf("leer línea del carrito: %w", err)
-	}
-
-	if input.Quantity <= 0 || current+input.Quantity > totalStock {
+	if input.Quantity <= 0 {
 		return reservation.Reservation{}, reservation.ErrInsufficientStock
 	}
 
-	// Upsert atómico: una sola línea por usuario+listing. El carrito no tiene
-	// fecha de vencimiento ni estado de reserva.
-	var res reservation.Reservation
-	err = tx.QueryRow(ctx, `
-		INSERT INTO cart_items (user_id, listing_id, quantity)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (user_id, listing_id)
-		DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity,
-		              updated_at = now()
-		RETURNING id, listing_id, quantity
-	`, input.UserID, info.ListingID, input.Quantity).Scan(
-		&res.ID, &res.ListingID, &res.Quantity,
-	)
+	var result reservation.Reservation
+	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		listings, err := listingsForReserveTx(ctx, tx, input.CardID, input.Language, input.VariantName)
+		if err != nil {
+			return err
+		}
+		if len(listings) == 0 {
+			return reservation.ErrInvalidListing
+		}
+
+		ids := make([]int64, len(listings))
+		for i, l := range listings {
+			ids[i] = l.id
+		}
+		// Lo que el usuario ya tiene en el carrito por listing descuenta de su
+		// capacidad: una línea no puede superar el stock físico de su listing.
+		current, err := cartQuantitiesTx(ctx, tx, input.UserID, ids)
+		if err != nil {
+			return err
+		}
+
+		// Del más barato al más caro (el catálogo anuncia el precio "desde").
+		// Con precios iguales, el id menor mantiene el reparto determinista.
+		ordered := append([]listingForReserve(nil), listings...)
+		sort.SliceStable(ordered, func(i, j int) bool {
+			if ordered[i].priceCOP != ordered[j].priceCOP {
+				return ordered[i].priceCOP < ordered[j].priceCOP
+			}
+			return ordered[i].id < ordered[j].id
+		})
+
+		remaining := input.Quantity
+		bestAdd := -1
+		for _, l := range ordered {
+			free := l.quantity - current[l.id]
+			if free <= 0 {
+				continue
+			}
+			add := min(free, remaining)
+			if add <= 0 {
+				break
+			}
+
+			var (
+				lineID  int64
+				lineQty int
+			)
+			// Upsert atómico: una línea por usuario+listing. El carrito no tiene
+			// fecha de vencimiento ni estado de reserva.
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO cart_items (user_id, listing_id, quantity)
+				VALUES ($1, $2, $3)
+				ON CONFLICT (user_id, listing_id)
+				DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity,
+				              updated_at = now()
+				RETURNING id, quantity
+			`, input.UserID, l.id, add).Scan(&lineID, &lineQty); err != nil {
+				return fmt.Errorf("agregar al carrito: %w", err)
+			}
+			// Cambiar la cantidad invalida el pago abierto que incluía la línea.
+			if err := closeCheckoutsHoldingTx(ctx, tx, lineID); err != nil {
+				return err
+			}
+
+			// Se devuelve la línea que más unidades aportó al pedido: es la que
+			// mejor representa lo que el cliente acaba de agregar.
+			if add > bestAdd {
+				bestAdd = add
+				result.ID = lineID
+				result.ListingID = l.id
+				result.Quantity = lineQty
+				result.MaxQuantity = l.quantity
+				result.CardID = l.cardID
+				result.CardName = l.cardName
+				result.VariantName = l.variant
+				result.Language = l.language
+				result.PriceUSD = l.priceUSD
+				result.PriceCOP = l.priceCOP
+				result.CardImage = l.imageURL
+			}
+
+			remaining -= add
+			if remaining == 0 {
+				break
+			}
+		}
+		if remaining > 0 {
+			return reservation.ErrInsufficientStock
+		}
+		return nil
+	})
 	if err != nil {
-		return reservation.Reservation{}, fmt.Errorf("agregar al carrito: %w", err)
-	}
-	// Si cambió la cantidad, el pago abierto ya no corresponde al carrito.
-	if err := closeCheckoutsHoldingTx(ctx, tx, res.ID); err != nil {
 		return reservation.Reservation{}, err
 	}
+	result.UserID = input.UserID
+	return result, nil
+}
 
-	if err := tx.Commit(ctx); err != nil {
-		return reservation.Reservation{}, err
+// listingsForReserveTx devuelve los listings activos con stock de una carta e
+// idioma (y acabado, si se indica), bloqueados en orden de id para serializar
+// reservas concurrentes sin interbloquearse.
+func listingsForReserveTx(ctx context.Context, tx pgx.Tx, cardID int64, language, variantName string) ([]listingForReserve, error) {
+	query := `
+		SELECT il.id, il.quantity, il.price_usd, il.price_cop,
+		       cv.card_id, c.name, cv.variant_name, il.language,
+		       COALESCE(
+		           (SELECT vi.small_url FROM card_images vi WHERE vi.variant_id = cv.id AND vi.small_url <> '' LIMIT 1),
+		           (SELECT ci.small_url FROM card_images ci WHERE ci.card_id = c.id AND ci.small_url <> '' LIMIT 1),
+		           ''
+		       )
+		  FROM inventory_listings il
+		  JOIN card_variants cv ON cv.id = il.variant_id
+		  JOIN cards c ON c.id = cv.card_id
+		 WHERE cv.card_id = $1
+		   AND il.language = $2
+		   AND il.status = 'active'
+		   AND il.quantity > 0`
+	args := []any{cardID, language}
+	if variantName != "" {
+		query += ` AND LOWER(cv.variant_name) = LOWER($3)`
+		args = append(args, variantName)
 	}
+	query += ` ORDER BY il.id FOR UPDATE OF il`
 
-	res.MaxQuantity = totalStock
-	res.CardID = info.CardID
-	res.CardName = info.CardName
-	res.VariantName = info.VariantName
-	res.Language = info.Language
-	res.PriceUSD = info.PriceUSD
-	res.PriceCOP = info.PriceCOP
-	res.CardImage = info.CardImage
-	return res, nil
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("buscar listings para reserva: %w", err)
+	}
+	defer rows.Close()
+
+	var out []listingForReserve
+	for rows.Next() {
+		var l listingForReserve
+		if err := rows.Scan(&l.id, &l.quantity, &l.priceUSD, &l.priceCOP,
+			&l.cardID, &l.cardName, &l.variant, &l.language, &l.imageURL); err != nil {
+			return nil, fmt.Errorf("escanear listing para reserva: %w", err)
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// cartQuantitiesTx devuelve las cantidades que el usuario ya tiene en el
+// carrito para esos listings, bloqueando las líneas para que dos "agregar"
+// simultáneos no lean el mismo valor.
+func cartQuantitiesTx(ctx context.Context, tx pgx.Tx, userID string, listingIDs []int64) (map[int64]int, error) {
+	current := make(map[int64]int, len(listingIDs))
+	if len(listingIDs) == 0 {
+		return current, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT listing_id, quantity
+		  FROM cart_items
+		 WHERE user_id = $1 AND listing_id = ANY($2)
+		 FOR UPDATE`, userID, listingIDs)
+	if err != nil {
+		return nil, fmt.Errorf("leer líneas del carrito: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			listingID int64
+			quantity  int
+		)
+		if err := rows.Scan(&listingID, &quantity); err != nil {
+			return nil, fmt.Errorf("escanear línea del carrito: %w", err)
+		}
+		current[listingID] = quantity
+	}
+	return current, rows.Err()
 }
 
 // maxQuantitySQL es el tope del selector: el stock físico del listing (0 si no

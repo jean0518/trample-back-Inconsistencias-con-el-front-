@@ -221,6 +221,17 @@ func (r *ReservationRepository) Reserve(ctx context.Context, input reservation.R
 		if remaining > 0 {
 			return reservation.ErrInsufficientStock
 		}
+
+		// La respuesta se agrupa igual que GET /cart: si la cantidad se surtió
+		// de varios listings del mismo precio, se devuelve un solo ítem.
+		grouped, err := groupedReservationTx(ctx, tx, input.UserID, cartGroupKey{
+			cardID: result.CardID, variant: result.VariantName, language: result.Language,
+			priceUSD: result.PriceUSD, priceCOP: result.PriceCOP,
+		})
+		if err != nil {
+			return err
+		}
+		result = grouped
 		return nil
 	})
 	if err != nil {
@@ -311,22 +322,49 @@ const maxQuantitySQL = `GREATEST(
 		       CASE WHEN il.status = 'active' THEN il.quantity ELSE 0 END,
 		       0)::int`
 
+// ListActiveByUser devuelve el carrito agrupado por oferta: una fila por
+// (carta, idioma, acabado y precio), aunque las unidades se surtan de varios
+// listings/dueños. El id devuelto es el de la línea más antigua del grupo y
+// sirve de ancla para editar o quitar todo el grupo.
 func (r *ReservationRepository) ListActiveByUser(ctx context.Context, userID string) ([]reservation.Reservation, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT cr.id, cr.listing_id, cr.quantity, to_timestamp(0),
-		       c.id, c.name, lcv.variant_name, cr.listing_id,
-		       il.language, il.price_usd, il.price_cop, `+maxQuantitySQL+`,
+		WITH grouped AS (
+			SELECT MIN(cr.id) AS id,
+			       MIN(cr.listing_id) AS listing_id,
+			       SUM(cr.quantity)::int AS quantity,
+			       MIN(cr.created_at) AS created_at,
+			       c.id AS card_id, c.name AS card_name,
+			       lcv.variant_name, lcv.id AS variant_id,
+			       il.language,
+			       il.price_usd::float8 AS price_usd,
+			       il.price_cop::float8 AS price_cop
+			  FROM cart_items cr
+			  JOIN inventory_listings il ON il.id = cr.listing_id
+			  JOIN card_variants lcv ON lcv.id = il.variant_id
+			  JOIN cards c ON c.id = lcv.card_id
+			 WHERE cr.user_id = $1
+			 GROUP BY c.id, c.name, lcv.variant_name, lcv.id, il.language,
+			          il.price_usd::float8, il.price_cop::float8
+		)
+		SELECT g.id, g.listing_id, g.quantity, to_timestamp(0),
+		       g.card_id, g.card_name, g.variant_name, g.variant_id, g.language,
+		       g.price_usd, g.price_cop,
+		       (SELECT GREATEST(SUM(GREATEST(il2.quantity, 0)), 0)::int
+		          FROM inventory_listings il2
+		          JOIN card_variants cv2 ON cv2.id = il2.variant_id
+		         WHERE cv2.card_id = g.card_id
+		           AND cv2.variant_name = g.variant_name
+		           AND il2.language = g.language
+		           AND il2.price_usd::float8 = g.price_usd
+		           AND il2.price_cop::float8 = g.price_cop
+		           AND il2.status = 'active'),
 		       COALESCE(
-		           (SELECT vi.small_url FROM card_images vi WHERE vi.variant_id = lcv.id AND vi.small_url <> '' LIMIT 1),
-		           (SELECT ci.small_url FROM card_images ci WHERE ci.card_id = c.id AND ci.small_url <> '' LIMIT 1),
+		           (SELECT vi.small_url FROM card_images vi WHERE vi.variant_id = g.variant_id AND vi.small_url <> '' LIMIT 1),
+		           (SELECT ci.small_url FROM card_images ci WHERE ci.card_id = g.card_id AND ci.small_url <> '' LIMIT 1),
 		           ''
 		       )
-		FROM cart_items cr
-		JOIN inventory_listings il ON il.id = cr.listing_id
-		JOIN card_variants lcv ON lcv.id = il.variant_id
-		JOIN cards c ON c.id = lcv.card_id
-		WHERE cr.user_id = $1
-		ORDER BY cr.created_at DESC
+		  FROM grouped g
+		 ORDER BY g.created_at DESC, g.id
 	`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("listar reservas: %w", err)
@@ -336,11 +374,12 @@ func (r *ReservationRepository) ListActiveByUser(ctx context.Context, userID str
 	var out []reservation.Reservation
 	for rows.Next() {
 		var res reservation.Reservation
+		// variantID solo fuerza el agrupado de Postgres; no se expone.
+		var variantID int64
 		if err := rows.Scan(
 			&res.ID, &res.ListingID, &res.Quantity, &res.ExpiresAt,
-			&res.CardID, &res.CardName, &res.VariantName, &res.ListingID,
-			&res.Language, &res.PriceUSD, &res.PriceCOP, &res.MaxQuantity,
-			&res.CardImage,
+			&res.CardID, &res.CardName, &res.VariantName, &variantID, &res.Language,
+			&res.PriceUSD, &res.PriceCOP, &res.MaxQuantity, &res.CardImage,
 		); err != nil {
 			return nil, fmt.Errorf("escanear reserva: %w", err)
 		}
@@ -385,6 +424,79 @@ func (r *ReservationRepository) ListActiveByUserAndIDs(ctx context.Context, user
 		out = append(out, res)
 	}
 	return out, rows.Err()
+}
+
+// ExpandCartItemIDs convierte los ids ancla que devuelve GET /cart (el mínimo
+// de cada grupo) en todas las líneas reales del grupo. El checkout sigue
+// trabajando por línea para descontar cada listing, pero el carrito se muestra
+// como un solo ítem. Devuelve reservation.ErrNotFound si algún ancla ya no
+// pertenece al usuario.
+func (r *ReservationRepository) ExpandCartItemIDs(ctx context.Context, userID string, ids []int64) ([]int64, error) {
+	ids = uniqueIDs(ids)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	var found int
+	if err := r.db.QueryRow(ctx, `
+		SELECT count(*)::int FROM cart_items
+		 WHERE user_id = $1 AND id = ANY($2)
+	`, userID, ids).Scan(&found); err != nil {
+		return nil, fmt.Errorf("verificar líneas del carrito: %w", err)
+	}
+	if found != len(ids) {
+		return nil, reservation.ErrNotFound
+	}
+
+	rows, err := r.db.Query(ctx, `
+		WITH anchors AS (
+			SELECT DISTINCT cv.card_id, cv.variant_name, il.language,
+			       il.price_usd::float8 AS price_usd, il.price_cop::float8 AS price_cop
+			  FROM cart_items cr
+			  JOIN inventory_listings il ON il.id = cr.listing_id
+			  JOIN card_variants cv ON cv.id = il.variant_id
+			 WHERE cr.user_id = $1 AND cr.id = ANY($2)
+		)
+		SELECT DISTINCT c.id
+		  FROM cart_items c
+		  JOIN inventory_listings il2 ON il2.id = c.listing_id
+		  JOIN card_variants cv2 ON cv2.id = il2.variant_id
+		  JOIN anchors a ON cv2.card_id = a.card_id
+		                AND cv2.variant_name = a.variant_name
+		                AND il2.language = a.language
+		                AND il2.price_usd::float8 = a.price_usd
+		                AND il2.price_cop::float8 = a.price_cop
+		 WHERE c.user_id = $1
+		 ORDER BY c.id
+	`, userID, ids)
+	if err != nil {
+		return nil, fmt.Errorf("expandir líneas del carrito: %w", err)
+	}
+	defer rows.Close()
+
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("escanear línea expandida: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// uniqueIDs quita duplicados conservando el orden.
+func uniqueIDs(ids []int64) []int64 {
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 func (r *ReservationRepository) Confirm(ctx context.Context, userID string, ids []int64) error {
@@ -439,28 +551,161 @@ func (r *ReservationRepository) ExtendExpiry(ctx context.Context, userID string,
 	return nil
 }
 
-func (r *ReservationRepository) Remove(ctx context.Context, userID string, id int64) error {
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
+// cartGroupKey identifica una oferta del carrito: carta, acabado, idioma y
+// precio. Las líneas con la misma clave se muestran como un solo ítem aunque
+// vengan de listings/dueños distintos.
+type cartGroupKey struct {
+	cardID   int64
+	variant  string
+	language string
+	priceUSD float64
+	priceCOP float64
+}
 
-	tag, err := tx.Exec(ctx, `
-		DELETE FROM cart_items WHERE id = $1 AND user_id = $2
-	`, id, userID)
+type cartGroupListing struct {
+	id    int64
+	stock int
+}
+
+type cartGroupRow struct {
+	id        int64
+	listingID int64
+	quantity  int
+}
+
+// cartItemGroupKeyTx resuelve la clave de grupo de una línea concreta.
+func cartItemGroupKeyTx(ctx context.Context, tx pgx.Tx, userID string, id int64) (cartGroupKey, error) {
+	var key cartGroupKey
+	err := tx.QueryRow(ctx, `
+		SELECT cv.card_id, cv.variant_name, il.language,
+		       il.price_usd::float8, il.price_cop::float8
+		  FROM cart_items cr
+		  JOIN inventory_listings il ON il.id = cr.listing_id
+		  JOIN card_variants cv ON cv.id = il.variant_id
+		 WHERE cr.id = $1 AND cr.user_id = $2
+	`, id, userID).Scan(&key.cardID, &key.variant, &key.language, &key.priceUSD, &key.priceCOP)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return cartGroupKey{}, reservation.ErrNotFound
+	}
 	if err != nil {
-		return fmt.Errorf("quitar carta del carrito: %w", err)
+		return cartGroupKey{}, fmt.Errorf("buscar línea del carrito: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return reservation.ErrNotFound
+	return key, nil
+}
+
+// groupedReservationTx arma el ítem agregado (todas las líneas del grupo) tal
+// como lo devuelve GET /cart. Se usa tras agregar o editar cantidades para que
+// la respuesta coincida con lo que verá el cliente.
+func groupedReservationTx(ctx context.Context, tx pgx.Tx, userID string, key cartGroupKey) (reservation.Reservation, error) {
+	var (
+		res       reservation.Reservation
+		variantID int64
+	)
+	err := tx.QueryRow(ctx, `
+		WITH grouped AS (
+			SELECT MIN(cr.id) AS id,
+			       MIN(cr.listing_id) AS listing_id,
+			       SUM(cr.quantity)::int AS quantity,
+			       c.id AS card_id, c.name AS card_name,
+			       lcv.variant_name, lcv.id AS variant_id,
+			       il.language,
+			       il.price_usd::float8 AS price_usd,
+			       il.price_cop::float8 AS price_cop
+			  FROM cart_items cr
+			  JOIN inventory_listings il ON il.id = cr.listing_id
+			  JOIN card_variants lcv ON lcv.id = il.variant_id
+			  JOIN cards c ON c.id = lcv.card_id
+			 WHERE cr.user_id = $1
+			   AND c.id = $2
+			   AND lcv.variant_name = $3
+			   AND il.language = $4
+			   AND il.price_usd::float8 = $5
+			   AND il.price_cop::float8 = $6
+			 GROUP BY c.id, c.name, lcv.variant_name, lcv.id, il.language,
+			          il.price_usd::float8, il.price_cop::float8
+		)
+		SELECT g.id, g.listing_id, g.quantity, to_timestamp(0),
+		       g.card_id, g.card_name, g.variant_name, g.variant_id, g.language,
+		       g.price_usd, g.price_cop,
+		       (SELECT GREATEST(SUM(GREATEST(il2.quantity, 0)), 0)::int
+		          FROM inventory_listings il2
+		          JOIN card_variants cv2 ON cv2.id = il2.variant_id
+		         WHERE cv2.card_id = g.card_id
+		           AND cv2.variant_name = g.variant_name
+		           AND il2.language = g.language
+		           AND il2.price_usd::float8 = g.price_usd
+		           AND il2.price_cop::float8 = g.price_cop
+		           AND il2.status = 'active'),
+		       COALESCE(
+		           (SELECT vi.small_url FROM card_images vi WHERE vi.variant_id = g.variant_id AND vi.small_url <> '' LIMIT 1),
+		           (SELECT ci.small_url FROM card_images ci WHERE ci.card_id = g.card_id AND ci.small_url <> '' LIMIT 1),
+		           ''
+		       )
+		  FROM grouped g
+	`, userID, key.cardID, key.variant, key.language, key.priceUSD, key.priceCOP).Scan(
+		&res.ID, &res.ListingID, &res.Quantity, &res.ExpiresAt,
+		&res.CardID, &res.CardName, &res.VariantName, &variantID, &res.Language,
+		&res.PriceUSD, &res.PriceCOP, &res.MaxQuantity, &res.CardImage)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return reservation.Reservation{}, reservation.ErrNotFound
+		}
+		return reservation.Reservation{}, fmt.Errorf("leer grupo del carrito: %w", err)
 	}
-	// Quitar una carta cambia el total: el pago abierto que la incluía ya no
-	// corresponde al carrito y no debe poder cobrarse con el monto anterior.
-	if err := closeCheckoutsHoldingTx(ctx, tx, id); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	res.UserID = userID
+	return res, nil
+}
+
+// Remove quita del carrito todo el grupo del ítem mostrado: si sus unidades se
+// surtían de varios listings/dueños, se eliminan todas las líneas del grupo.
+func (r *ReservationRepository) Remove(ctx context.Context, userID string, id int64) error {
+	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		key, err := cartItemGroupKeyTx(ctx, tx, userID, id)
+		if err != nil {
+			return err
+		}
+
+		rows, err := tx.Query(ctx, `
+			DELETE FROM cart_items c
+			 USING inventory_listings il, card_variants cv
+			 WHERE c.user_id = $1
+			   AND c.listing_id = il.id
+			   AND il.variant_id = cv.id
+			   AND cv.card_id = $2
+			   AND cv.variant_name = $3
+			   AND il.language = $4
+			   AND il.price_usd::float8 = $5
+			   AND il.price_cop::float8 = $6
+			RETURNING c.id
+		`, userID, key.cardID, key.variant, key.language, key.priceUSD, key.priceCOP)
+		if err != nil {
+			return fmt.Errorf("quitar cartas del carrito: %w", err)
+		}
+		var removed []int64
+		for rows.Next() {
+			var lineID int64
+			if err := rows.Scan(&lineID); err != nil {
+				rows.Close()
+				return fmt.Errorf("escanear línea quitada: %w", err)
+			}
+			removed = append(removed, lineID)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(removed) == 0 {
+			return reservation.ErrNotFound
+		}
+		// Quitar cambios en el carrito: el pago abierto que las incluía deja de
+		// corresponder al monto que se le mostró al cliente.
+		for _, lineID := range removed {
+			if err := closeCheckoutsHoldingTx(ctx, tx, lineID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ReleaseActiveByID quita una línea del carrito sin importar el usuario. Es la
@@ -479,109 +724,180 @@ func (r *ReservationRepository) ReleaseActiveByID(ctx context.Context, id int64)
 	})
 }
 
-// UpdateQuantity fija la cantidad de una reserva activa del usuario en una
-// transacción. Bloquea primero el listing y después la reserva, el mismo orden
-// que Reserve, para serializar contra otras reservas del listing sin
-// interbloquearse. expires_at no se toca.
+// UpdateQuantity fija la cantidad del ítem del carrito. El id es el ancla del
+// grupo que muestra GET /cart, así que la cantidad se reparte entre todos los
+// listings de ese grupo. Bloquea los listings en orden de id y después las
+// líneas, el mismo orden que Reserve, para no interbloquearse.
 func (r *ReservationRepository) UpdateQuantity(ctx context.Context, userID string, id int64, quantity int) (reservation.Reservation, error) {
 	if quantity < 1 {
 		return reservation.Reservation{}, reservation.ErrInvalidQuantity
 	}
 
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return reservation.Reservation{}, err
-	}
-	defer tx.Rollback(ctx)
-
-	var listingID int64
-	err = tx.QueryRow(ctx, `
-		SELECT listing_id FROM cart_items
-		WHERE id = $1 AND user_id = $2
-	`, id, userID).Scan(&listingID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return reservation.Reservation{}, reservation.ErrNotFound
-		}
-		return reservation.Reservation{}, fmt.Errorf("buscar reserva a editar: %w", err)
-	}
-
-	// Un listing pausado no tiene stock comprable: se puede bajar, no subir.
-	var stock int
-	if err := tx.QueryRow(ctx, `
-		SELECT CASE WHEN status = 'active' THEN quantity ELSE 0 END
-		FROM inventory_listings WHERE id = $1
-		FOR UPDATE
-	`, listingID).Scan(&stock); err != nil {
-		return reservation.Reservation{}, fmt.Errorf("bloquear listing de la reserva: %w", err)
-	}
-
-	// Se relee con la reserva bloqueada: entre la primera lectura y el bloqueo
-	// del listing pudo venderse, quitarse o vencer.
 	var res reservation.Reservation
-	err = tx.QueryRow(ctx, `
-		SELECT cr.id, cr.listing_id, cr.quantity, to_timestamp(0),
-		       c.id, c.name, cv.variant_name, il.language, il.price_usd, il.price_cop,
-		       COALESCE(
-		           (SELECT vi.small_url FROM card_images vi WHERE vi.variant_id = cv.id AND vi.small_url <> '' LIMIT 1),
-		           (SELECT ci.small_url FROM card_images ci WHERE ci.card_id = c.id AND ci.small_url <> '' LIMIT 1),
-		           ''
-		       )
-		FROM cart_items cr
-		JOIN inventory_listings il ON il.id = cr.listing_id
-		JOIN card_variants cv ON cv.id = il.variant_id
-		JOIN cards c ON c.id = cv.card_id
-		WHERE cr.id = $1 AND cr.user_id = $2
-		FOR UPDATE OF cr
-	`, id, userID).Scan(
-		&res.ID, &res.ListingID, &res.Quantity, &res.ExpiresAt,
-		&res.CardID, &res.CardName, &res.VariantName, &res.Language,
-		&res.PriceUSD, &res.PriceCOP, &res.CardImage,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return reservation.Reservation{}, reservation.ErrNotFound
+	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		key, err := cartItemGroupKeyTx(ctx, tx, userID, id)
+		if err != nil {
+			return err
 		}
-		return reservation.Reservation{}, fmt.Errorf("bloquear reserva a editar: %w", err)
-	}
 
-	// Con el pago en curso el monto ya se le mostró al cliente en Bold.
-	var inCheckout bool
-	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM payment_checkouts
-			WHERE status = 'open' AND expires_at > now() AND $1 = ANY(reservation_ids)
-		)
-	`, id).Scan(&inCheckout); err != nil {
-		return reservation.Reservation{}, fmt.Errorf("buscar pago en curso de la reserva: %w", err)
-	}
-	if inCheckout {
-		return reservation.Reservation{}, reservation.ErrCheckoutInProgress
-	}
+		// Listings del grupo, bloqueados en orden de id. Un listing pausado no
+		// tiene stock comprable (0): se puede bajar, no subir.
+		listings := []cartGroupListing{}
+		rowsListings, err := tx.Query(ctx, `
+			SELECT il.id, CASE WHEN il.status = 'active' THEN il.quantity ELSE 0 END
+			  FROM inventory_listings il
+			  JOIN card_variants cv ON cv.id = il.variant_id
+			 WHERE cv.card_id = $1
+			   AND cv.variant_name = $2
+			   AND il.language = $3
+			   AND il.price_usd::float8 = $4
+			   AND il.price_cop::float8 = $5
+			 ORDER BY il.id
+			 FOR UPDATE OF il
+		`, key.cardID, key.variant, key.language, key.priceUSD, key.priceCOP)
+		if err != nil {
+			return fmt.Errorf("bloquear listings del grupo: %w", err)
+		}
+		for rowsListings.Next() {
+			var l cartGroupListing
+			if err := rowsListings.Scan(&l.id, &l.stock); err != nil {
+				rowsListings.Close()
+				return fmt.Errorf("escanear listing del grupo: %w", err)
+			}
+			listings = append(listings, l)
+		}
+		rowsListings.Close()
+		if err := rowsListings.Err(); err != nil {
+			return err
+		}
 
-	res.MaxQuantity = stock
-	// Bajar siempre se permite, aunque el stock haya quedado por debajo.
-	if quantity > res.Quantity && quantity > res.MaxQuantity {
-		return reservation.Reservation{}, reservation.ErrInsufficientStock
-	}
+		// Líneas actuales del grupo.
+		groupRows := []cartGroupRow{}
+		existing := map[int64]int{}
+		rowsCart, err := tx.Query(ctx, `
+			SELECT cr.id, cr.listing_id, cr.quantity
+			  FROM cart_items cr
+			  JOIN inventory_listings il ON il.id = cr.listing_id
+			  JOIN card_variants cv ON cv.id = il.variant_id
+			 WHERE cr.user_id = $1
+			   AND cv.card_id = $2
+			   AND cv.variant_name = $3
+			   AND il.language = $4
+			   AND il.price_usd::float8 = $5
+			   AND il.price_cop::float8 = $6
+			 ORDER BY cr.id
+			 FOR UPDATE OF cr
+		`, userID, key.cardID, key.variant, key.language, key.priceUSD, key.priceCOP)
+		if err != nil {
+			return fmt.Errorf("bloquear líneas del grupo: %w", err)
+		}
+		for rowsCart.Next() {
+			var row cartGroupRow
+			if err := rowsCart.Scan(&row.id, &row.listingID, &row.quantity); err != nil {
+				rowsCart.Close()
+				return fmt.Errorf("escanear línea del grupo: %w", err)
+			}
+			groupRows = append(groupRows, row)
+			existing[row.listingID] = row.quantity
+		}
+		rowsCart.Close()
+		if err := rowsCart.Err(); err != nil {
+			return err
+		}
+		if len(groupRows) == 0 {
+			return reservation.ErrNotFound
+		}
 
-	if quantity == res.Quantity {
-		return res, tx.Commit(ctx)
-	}
+		// Con el pago en curso el monto ya se le mostró al cliente en Bold.
+		rowIDs := make([]int64, len(groupRows))
+		currentTotal := 0
+		for i, row := range groupRows {
+			rowIDs[i] = row.id
+			currentTotal += row.quantity
+		}
+		var inCheckout bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM payment_checkouts
+				 WHERE status = 'open' AND expires_at > now() AND reservation_ids && $1::bigint[]
+			)
+		`, rowIDs).Scan(&inCheckout); err != nil {
+			return fmt.Errorf("buscar pago en curso del grupo: %w", err)
+		}
+		if inCheckout {
+			return reservation.ErrCheckoutInProgress
+		}
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE cart_items SET quantity = $2, updated_at = now() WHERE id = $1
-	`, id, quantity); err != nil {
-		return reservation.Reservation{}, fmt.Errorf("actualizar cantidad del carrito: %w", err)
-	}
-	res.Quantity = quantity
-	// Un checkout abierto ya vencido sigue apuntando a la línea con el monto
-	// viejo; se cierra igual que al agregar o quitar.
-	if err := closeCheckoutsHoldingTx(ctx, tx, id); err != nil {
-		return reservation.Reservation{}, err
-	}
+		switch {
+		case quantity > currentTotal:
+			// Subir: se reparte el aumento entre los listings con hueco.
+			delta := quantity - currentTotal
+			for _, l := range listings {
+				free := l.stock - existing[l.id]
+				if free <= 0 {
+					continue
+				}
+				add := min(free, delta)
+				if add <= 0 {
+					break
+				}
+				var lineID int64
+				if err := tx.QueryRow(ctx, `
+					INSERT INTO cart_items (user_id, listing_id, quantity)
+					VALUES ($1, $2, $3)
+					ON CONFLICT (user_id, listing_id)
+					DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity,
+					              updated_at = now()
+					RETURNING id
+				`, userID, l.id, add).Scan(&lineID); err != nil {
+					return fmt.Errorf("actualizar cantidad del carrito: %w", err)
+				}
+				// Un checkout abierto ya vencido sigue apuntando a la línea con
+				// el monto viejo; se cierra igual que al agregar o quitar.
+				if err := closeCheckoutsHoldingTx(ctx, tx, lineID); err != nil {
+					return err
+				}
+				delta -= add
+				if delta == 0 {
+					break
+				}
+			}
+			if delta > 0 {
+				return reservation.ErrInsufficientStock
+			}
+		case quantity < currentTotal:
+			// Bajar: se recortan primero las líneas de id mayor para conservar
+			// el id ancla (el menor) mientras quede al menos una unidad.
+			remove := currentTotal - quantity
+			sort.Slice(groupRows, func(i, j int) bool { return groupRows[i].id > groupRows[j].id })
+			for _, row := range groupRows {
+				if remove == 0 {
+					break
+				}
+				cut := min(row.quantity, remove)
+				if cut <= 0 {
+					continue
+				}
+				if cut == row.quantity {
+					if _, err := tx.Exec(ctx, `DELETE FROM cart_items WHERE id = $1`, row.id); err != nil {
+						return fmt.Errorf("quitar línea del carrito: %w", err)
+					}
+				} else if _, err := tx.Exec(ctx, `
+					UPDATE cart_items SET quantity = quantity - $2, updated_at = now() WHERE id = $1
+				`, row.id, cut); err != nil {
+					return fmt.Errorf("actualizar cantidad del carrito: %w", err)
+				}
+				if err := closeCheckoutsHoldingTx(ctx, tx, row.id); err != nil {
+					return err
+				}
+				remove -= cut
+			}
+		}
 
-	if err := tx.Commit(ctx); err != nil {
+		res, err = groupedReservationTx(ctx, tx, userID, key)
+		return err
+	})
+	if err != nil {
 		return reservation.Reservation{}, err
 	}
 	return res, nil

@@ -78,6 +78,9 @@ func (f *fakeReservations) ReleaseExpired(context.Context) (int64, error) {
 func (f *fakeReservations) FindListingForReserve(context.Context, int64, string, string) (reservation.ListingInfo, error) {
 	return reservation.ListingInfo{}, errors.New("no implementado en el fake")
 }
+func (f *fakeReservations) ExpandCartItemIDs(_ context.Context, _ string, ids []int64) ([]int64, error) {
+	return ids, nil
+}
 func (f *fakeReservations) ListReservationLogs(context.Context, reservation.LogFilter) ([]reservation.ReservationLog, int, error) {
 	return nil, 0, errors.New("no implementado en el fake")
 }

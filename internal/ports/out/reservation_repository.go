@@ -19,6 +19,10 @@ type ReservationRepository interface {
 	// ListActiveByUserAndIDs devuelve reservas activas de un usuario
 	// filtrando por ids. Se usa al confirmar la venta.
 	ListActiveByUserAndIDs(ctx context.Context, userID string, ids []int64) ([]reservation.Reservation, error)
+	// ExpandCartItemIDs convierte los ids ancla del carrito (un ítem agrupado
+	// puede surtirse de varios listings) en todas las líneas reales que lo
+	// componen. El checkout trabaja por línea para descontar cada listing.
+	ExpandCartItemIDs(ctx context.Context, userID string, ids []int64) ([]int64, error)
 	// Confirm marca las reservas indicadas del usuario como 'confirmed'.
 	Confirm(ctx context.Context, userID string, ids []int64) error
 	// ExtendExpiry renueva la ventana de las reservas activas indicadas del

@@ -89,6 +89,18 @@ func (uc *ConfirmSaleUseCase) Execute(ctx context.Context, input sale.ConfirmInp
 	if len(ids) == 0 && len(input.ProductReservationIDs) == 0 {
 		return ConfirmResult{}, sale.ErrEmptyCart
 	}
+	// GET /cart devuelve un ítem agrupado por oferta; el checkout necesita las
+	// líneas reales para descontar cada listing.
+	if len(ids) > 0 {
+		expanded, err := uc.reservations.ExpandCartItemIDs(ctx, input.UserID, ids)
+		if err != nil {
+			if errors.Is(err, reservation.ErrNotFound) {
+				return ConfirmResult{}, sale.ErrReservationExpired
+			}
+			return ConfirmResult{}, err
+		}
+		ids = expanded
+	}
 
 	input = normalizeFulfillment(input)
 

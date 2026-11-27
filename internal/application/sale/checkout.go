@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"trample-back/internal/domain/payment"
+	"trample-back/internal/domain/reservation"
 	"trample-back/internal/domain/sale"
 	"trample-back/internal/ports/out"
 )
@@ -84,6 +85,18 @@ func (uc *CreateCheckoutUseCase) Execute(ctx context.Context, input sale.Confirm
 	productIDs := input.ProductReservationIDs
 	if len(ids) == 0 && len(productIDs) == 0 {
 		return CreateCheckoutResult{}, sale.ErrEmptyCart
+	}
+	// GET /cart devuelve un ítem agrupado por oferta; el checkout necesita las
+	// líneas reales para descontar cada listing.
+	if len(ids) > 0 {
+		expanded, err := uc.reservations.ExpandCartItemIDs(ctx, input.UserID, ids)
+		if err != nil {
+			if errors.Is(err, reservation.ErrNotFound) {
+				return CreateCheckoutResult{}, sale.ErrReservationExpired
+			}
+			return CreateCheckoutResult{}, err
+		}
+		ids = expanded
 	}
 	if !uc.gateway.Configured() {
 		return CreateCheckoutResult{}, payment.ErrNotConfigured

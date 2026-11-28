@@ -75,6 +75,8 @@ type saleItemResponse struct {
 	// Propietario al vender: carpeta física de la carta.
 	OwnerID   *int64 `json:"owner_id,omitempty"`
 	OwnerName string `json:"owner_name,omitempty"`
+	// Miniatura de la carta; se omite si no tiene imagen.
+	ImageURL string `json:"image_url,omitempty"`
 }
 
 // productItemResponse es una línea de producto propio de la tienda en un pedido.
@@ -84,6 +86,8 @@ type productItemResponse struct {
 	Title     string `json:"title"`
 	Quantity  int    `json:"quantity"`
 	PriceCOP  int64  `json:"price_cop"`
+	// Primera imagen del producto; se omite si no tiene o se eliminó.
+	ImageURL string `json:"image_url,omitempty"`
 }
 
 type saleResponse struct {
@@ -186,6 +190,7 @@ func newSaleItemResponse(it sale.SaleItem) saleItemResponse {
 		ExpansionName: it.ExpansionName,
 		OwnerID:       it.OwnerID,
 		OwnerName:     it.OwnerName,
+		ImageURL:      it.ImageURL,
 	}
 }
 
@@ -198,6 +203,7 @@ func newSaleResponse(s sale.Sale) saleResponse {
 	for _, it := range s.ProductItems {
 		productItems = append(productItems, productItemResponse{
 			ID: it.ID, ProductID: it.ProductID, Title: it.Title, Quantity: it.Quantity, PriceCOP: it.PriceCOP,
+			ImageURL: it.ImageURL,
 		})
 	}
 	return saleResponse{

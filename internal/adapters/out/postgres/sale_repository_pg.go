@@ -256,10 +256,22 @@ func scanSale(row pgx.Row) (sale.Sale, error) {
 
 func (r *SaleRepository) loadItems(ctx context.Context, s *sale.Sale) error {
 	rows, err := r.db.Query(ctx, `
-		SELECT id, listing_id, card_id, card_name, language, quantity, price_cop, price_usd,
-		       COALESCE(variant_name, ''), COALESCE(game_code, ''), COALESCE(game_name, ''), COALESCE(expansion_name, ''),
-		       owner_id, COALESCE(owner_name, '')
-		FROM sale_items WHERE sale_id = $1 ORDER BY id
+		SELECT si.id, si.listing_id, si.card_id, si.card_name, si.language, si.quantity, si.price_cop, si.price_usd,
+		       COALESCE(si.variant_name, ''), COALESCE(si.game_code, ''), COALESCE(si.game_name, ''), COALESCE(si.expansion_name, ''),
+		       si.owner_id, COALESCE(si.owner_name, ''),
+		       -- La variante se busca por el snapshot (card_id + variant_name) y no
+		       -- por listing_id, que queda en null si el listing se borra.
+		       COALESCE(
+		         (SELECT vi.small_url
+		            FROM card_variants cv
+		            JOIN card_images vi ON vi.variant_id = cv.id
+		           WHERE cv.card_id = si.card_id AND cv.variant_name = si.variant_name
+		             AND vi.small_url <> ''
+		           LIMIT 1),
+		         (SELECT ci.small_url FROM card_images ci WHERE ci.card_id = si.card_id AND ci.small_url <> '' LIMIT 1),
+		         ''
+		       )
+		FROM sale_items si WHERE si.sale_id = $1 ORDER BY si.id
 	`, s.ID)
 	if err != nil {
 		return err
@@ -272,7 +284,7 @@ func (r *SaleRepository) loadItems(ctx context.Context, s *sale.Sale) error {
 		if err := rows.Scan(&it.ID, &it.ListingID, &it.CardID, &it.CardName,
 			&it.Language, &it.Quantity, &it.PriceCOP, &it.PriceUSD,
 			&it.VariantName, &it.GameCode, &it.GameName, &it.ExpansionName,
-			&it.OwnerID, &it.OwnerName); err != nil {
+			&it.OwnerID, &it.OwnerName, &it.ImageURL); err != nil {
 			return err
 		}
 		items = append(items, it)

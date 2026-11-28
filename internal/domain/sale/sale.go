@@ -180,6 +180,9 @@ type SaleItem struct {
 	// la carta incluso si el listing se elimina o cambia de dueño después.
 	OwnerID   *int64 `json:"owner_id,omitempty"`
 	OwnerName string `json:"owner_name,omitempty"`
+	// ImageURL es la miniatura de la carta (la de la variante vendida o, si no
+	// tiene, la de la carta). No es snapshot: se resuelve al leer el pedido.
+	ImageURL string `json:"image_url,omitempty"`
 }
 
 // ProductItem es una línea de producto de la venta: snapshot del título y el
@@ -191,6 +194,9 @@ type ProductItem struct {
 	Title     string `json:"title"`
 	Quantity  int    `json:"quantity"`
 	PriceCOP  int64  `json:"price_cop"`
+	// ImageURL es la primera imagen del producto por posición; vacía si el
+	// producto se eliminó.
+	ImageURL string `json:"image_url,omitempty"`
 }
 
 // Estados de un CheckoutIntent. Recordan al estado de la venta para quien viene

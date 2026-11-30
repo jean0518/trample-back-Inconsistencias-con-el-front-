@@ -39,7 +39,7 @@ var ErrNotInReview = errors.New("el pedido no está pendiente de revisión")
 // ErrNotShippable se devuelve al marcar como enviado o entregado un pedido que
 // no está en el estado correcto: no es de envío, no está pagado, ya se envió o
 // entregó, o requiere revisión (p. ej. un pago anulado: no se despacha).
-var ErrNotShippable = errors.New("el pedido no se puede despachar en su estado actual")
+var ErrNotShippable = errors.New("el pedido no se puede marcar como enviado o entregado en su estado actual")
 
 // ErrInsufficientStock se devuelve cuando, al registrar la venta, un listing ya no
 // tiene las unidades que se iban a vender (alguien editó el inventario mientras

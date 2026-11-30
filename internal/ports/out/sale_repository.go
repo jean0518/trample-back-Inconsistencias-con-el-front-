@@ -117,7 +117,7 @@ type SaleRepository interface {
 	// MarkShipped registra el despacho de un pedido pagado con envío
 	// (ErrNotShippable si no aplica, p. ej. requiere revisión).
 	MarkShipped(ctx context.Context, id int64, carrier, tracking string) (sale.Sale, error)
-	// MarkDelivered registra la entrega de un pedido ya enviado.
+	// MarkDelivered marca como entregado un envío despachado o una recogida pagada.
 	MarkDelivered(ctx context.Context, id int64) (sale.Sale, error)
 	// ConfirmReview quita la marca de revisión (ErrNotInReview si no la tenía).
 	ConfirmReview(ctx context.Context, id int64) (sale.Sale, error)

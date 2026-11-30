@@ -52,7 +52,8 @@ func (uc *FulfillmentUseCase) MarkShipped(ctx context.Context, id int64, carrier
 	return s, nil
 }
 
-// MarkDelivered registra la entrega de un pedido enviado.
+// MarkDelivered registra la entrega de un envío o la recogida de un pedido
+// pagado en tienda. El pedido debe estar pagado y no entregado.
 func (uc *FulfillmentUseCase) MarkDelivered(ctx context.Context, id int64) (sale.Sale, error) {
 	s, err := uc.sales.MarkDelivered(ctx, id)
 	if err != nil {

@@ -334,10 +334,20 @@ func (r *SaleRepository) loadItemsForSales(ctx context.Context, sales []sale.Sal
 
 	cardItems := make(map[int64][]sale.SaleItem, len(sales))
 	rows, err := r.db.Query(ctx, `
-		SELECT sale_id, id, listing_id, card_id, card_name, language, quantity, price_cop, price_usd,
-		       COALESCE(variant_name, ''), COALESCE(game_code, ''), COALESCE(game_name, ''), COALESCE(expansion_name, ''),
-		       owner_id, COALESCE(owner_name, '')
-		FROM sale_items WHERE sale_id = ANY($1) ORDER BY sale_id, id
+		SELECT si.sale_id, si.id, si.listing_id, si.card_id, si.card_name, si.language, si.quantity, si.price_cop, si.price_usd,
+		       COALESCE(si.variant_name, ''), COALESCE(si.game_code, ''), COALESCE(si.game_name, ''), COALESCE(si.expansion_name, ''),
+		       si.owner_id, COALESCE(si.owner_name, ''),
+		       COALESCE(
+		         (SELECT vi.small_url
+		            FROM card_variants cv
+		            JOIN card_images vi ON vi.variant_id = cv.id
+		           WHERE cv.card_id = si.card_id AND cv.variant_name = si.variant_name
+		             AND vi.small_url <> ''
+		           LIMIT 1),
+		         (SELECT ci.small_url FROM card_images ci WHERE ci.card_id = si.card_id AND ci.small_url <> '' LIMIT 1),
+		         ''
+		       )
+		FROM sale_items si WHERE si.sale_id = ANY($1) ORDER BY si.sale_id, si.id
 	`, ids)
 	if err != nil {
 		return err
@@ -350,7 +360,7 @@ func (r *SaleRepository) loadItemsForSales(ctx context.Context, sales []sale.Sal
 		if err := rows.Scan(&saleID, &it.ID, &it.ListingID, &it.CardID, &it.CardName,
 			&it.Language, &it.Quantity, &it.PriceCOP, &it.PriceUSD,
 			&it.VariantName, &it.GameCode, &it.GameName, &it.ExpansionName,
-			&it.OwnerID, &it.OwnerName); err != nil {
+			&it.OwnerID, &it.OwnerName, &it.ImageURL); err != nil {
 			rows.Close()
 			return err
 		}
@@ -363,8 +373,11 @@ func (r *SaleRepository) loadItemsForSales(ctx context.Context, sales []sale.Sal
 
 	productItems := make(map[int64][]sale.ProductItem, len(sales))
 	rows, err = r.db.Query(ctx, `
-		SELECT sale_id, id, product_id, title, quantity, price_cop
-		FROM sale_product_items WHERE sale_id = ANY($1) ORDER BY sale_id, id
+		SELECT spi.sale_id, spi.id, spi.product_id, spi.title, spi.quantity, spi.price_cop,
+		       COALESCE((SELECT pi.url FROM product_images pi
+		                  WHERE pi.product_id = spi.product_id AND pi.url <> ''
+		                  ORDER BY pi.position LIMIT 1), '')
+		FROM sale_product_items spi WHERE spi.sale_id = ANY($1) ORDER BY spi.sale_id, spi.id
 	`, ids)
 	if err != nil {
 		return err
@@ -374,7 +387,7 @@ func (r *SaleRepository) loadItemsForSales(ctx context.Context, sales []sale.Sal
 			saleID int64
 			it     sale.ProductItem
 		)
-		if err := rows.Scan(&saleID, &it.ID, &it.ProductID, &it.Title, &it.Quantity, &it.PriceCOP); err != nil {
+		if err := rows.Scan(&saleID, &it.ID, &it.ProductID, &it.Title, &it.Quantity, &it.PriceCOP, &it.ImageURL); err != nil {
 			rows.Close()
 			return err
 		}

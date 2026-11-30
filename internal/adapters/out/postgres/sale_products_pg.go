@@ -116,8 +116,11 @@ func restoreProductStockTx(ctx context.Context, tx pgx.Tx, saleID int64) error {
 // loadProductItems carga las líneas de producto de una venta.
 func (r *SaleRepository) loadProductItems(ctx context.Context, s *sale.Sale) error {
 	rows, err := r.db.Query(ctx, `
-		SELECT id, product_id, title, quantity, price_cop
-		  FROM sale_product_items WHERE sale_id = $1 ORDER BY id`, s.ID)
+		SELECT spi.id, spi.product_id, spi.title, spi.quantity, spi.price_cop,
+		       COALESCE((SELECT pi.url FROM product_images pi
+		                  WHERE pi.product_id = spi.product_id AND pi.url <> ''
+		                  ORDER BY pi.position LIMIT 1), '')
+		  FROM sale_product_items spi WHERE spi.sale_id = $1 ORDER BY spi.id`, s.ID)
 	if err != nil {
 		return err
 	}
@@ -126,7 +129,7 @@ func (r *SaleRepository) loadProductItems(ctx context.Context, s *sale.Sale) err
 	var items []sale.ProductItem
 	for rows.Next() {
 		var it sale.ProductItem
-		if err := rows.Scan(&it.ID, &it.ProductID, &it.Title, &it.Quantity, &it.PriceCOP); err != nil {
+		if err := rows.Scan(&it.ID, &it.ProductID, &it.Title, &it.Quantity, &it.PriceCOP, &it.ImageURL); err != nil {
 			return err
 		}
 		items = append(items, it)

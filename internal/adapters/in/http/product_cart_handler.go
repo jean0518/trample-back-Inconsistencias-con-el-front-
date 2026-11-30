@@ -28,15 +28,17 @@ type productCartItemResponse struct {
 	MaxQuantity int   `json:"max_quantity"`
 	PriceCOP    int64 `json:"price_cop"`
 	// LineTotalCOP es price_cop × quantity, para que el front no recalcule.
-	LineTotalCOP int64  `json:"line_total_cop"`
-	Image        string `json:"image"`
+	LineTotalCOP         int64  `json:"line_total_cop"`
+	Image                string `json:"image"`
+	SaleType             string `json:"sale_type"`
+	AllowsPartialPayment bool   `json:"allows_partial_payment"`
 }
 
 func toProductCartItem(r product.Reservation) productCartItemResponse {
 	return productCartItemResponse{
 		ID: r.ID, ProductID: r.ProductID, Title: r.Title, Quantity: r.Quantity, MaxQuantity: r.MaxQuantity,
 		PriceCOP: r.PriceCOP, LineTotalCOP: r.PriceCOP * int64(r.Quantity),
-		Image: r.ImageURL,
+		Image: r.ImageURL, SaleType: r.SaleType, AllowsPartialPayment: r.AllowsPartialPayment,
 	}
 }
 
@@ -68,6 +70,8 @@ func (h *ProductCartHandler) Add(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, product.ErrInsufficientStock):
 		Error(w, http.StatusConflict, "producto agotado o sin stock suficiente")
+	case errors.Is(err, product.ErrUserLimitExceeded):
+		Error(w, http.StatusConflict, "límite de unidades por usuario alcanzado")
 	case errors.Is(err, product.ErrNotFound):
 		Error(w, http.StatusNotFound, "producto no encontrado")
 	case err != nil:
@@ -129,6 +133,8 @@ func (h *ProductCartHandler) UpdateQuantity(w http.ResponseWriter, r *http.Reque
 	switch {
 	case errors.Is(err, product.ErrInsufficientStock):
 		Error(w, http.StatusConflict, "producto agotado o sin stock suficiente")
+	case errors.Is(err, product.ErrUserLimitExceeded):
+		Error(w, http.StatusConflict, "límite de unidades por usuario alcanzado")
 	case errors.Is(err, product.ErrCheckoutInProgress):
 		Error(w, http.StatusConflict, "hay un pago en curso con este producto")
 	case errors.Is(err, product.ErrNotFound):

@@ -113,7 +113,34 @@ func (uc *CreateCheckoutUseCase) Execute(ctx context.Context, input sale.Confirm
 	if err != nil {
 		return CreateCheckoutResult{}, err
 	}
-	if cart.totalCOP < minOnlinePaymentCOP {
+	kind := sale.CheckoutKindSale
+	chargeTotal := cart.totalCOP
+	presaleItems := []sale.ProductItem{}
+	presaleTotal := int64(0)
+	presalePaid := int64(0)
+	checkoutProductItems := cart.productItems
+
+	if input.PresaleDepositCOP != nil {
+		deposit := *input.PresaleDepositCOP
+		if len(cart.presaleItems) == 0 || deposit <= 0 || deposit > cart.presaleTotalCOP {
+			return CreateCheckoutResult{}, sale.ErrPartialPaymentInvalid
+		}
+		minimum := (cart.presaleTotalCOP + 1) / 2
+		if deposit < minimum {
+			return CreateCheckoutResult{}, sale.ErrPartialPaymentTooLow
+		}
+		// 100 % del valor de preventa es una compra completa, no una reserva.
+		if deposit < cart.presaleTotalCOP {
+			kind = sale.CheckoutKindPresaleDeposit
+			chargeTotal = cart.totalCOP - cart.presaleTotalCOP + deposit
+			presaleItems = cart.presaleItems
+			presaleTotal = cart.presaleTotalCOP
+			presalePaid = deposit
+			checkoutProductItems = cart.generalProductItems
+		}
+	}
+
+	if chargeTotal < minOnlinePaymentCOP {
 		return CreateCheckoutResult{}, payment.ErrAmountTooLow
 	}
 
@@ -126,8 +153,10 @@ func (uc *CreateCheckoutUseCase) Execute(ctx context.Context, input sale.Confirm
 	// matches indica si un checkout abierto corresponde a este mismo carrito.
 	matches := func(c sale.CheckoutIntent) bool {
 		return c.ExpiresAt.After(now) &&
+			(c.Kind == kind || c.Kind == "") &&
 			c.Fulfillment == input.Fulfillment &&
-			c.TotalCOP == cart.totalCOP &&
+			c.TotalCOP == chargeTotal &&
+			c.PresalePaidCOP == presalePaid &&
 			sameReservations(c.ReservationIDs, ids) &&
 			sameReservations(c.ProductReservationIDs, productIDs)
 	}
@@ -140,7 +169,7 @@ func (uc *CreateCheckoutUseCase) Execute(ctx context.Context, input sale.Confirm
 		checkout, err = uc.sales.ExtendCheckout(ctx, checkout.Reference, expiresAt)
 		if err != nil {
 			// El checkout se cerró entre la lectura y ahora; se vuelve a crear.
-			checkout, err = uc.createOrJoin(ctx, input, cart, ids, now, matches)
+			checkout, err = uc.createOrJoin(ctx, input, cart, ids, now, matches, kind, chargeTotal, presaleItems, presaleTotal, presalePaid, checkoutProductItems)
 			if err != nil {
 				return CreateCheckoutResult{}, err
 			}
@@ -152,7 +181,7 @@ func (uc *CreateCheckoutUseCase) Execute(ctx context.Context, input sale.Confirm
 		if _, err := uc.sales.CloseOpenCheckouts(ctx, input.UserID); err != nil {
 			return CreateCheckoutResult{}, err
 		}
-		checkout, err = uc.createOrJoin(ctx, input, cart, ids, now, matches)
+		checkout, err = uc.createOrJoin(ctx, input, cart, ids, now, matches, kind, chargeTotal, presaleItems, presaleTotal, presalePaid, checkoutProductItems)
 		if err != nil {
 			return CreateCheckoutResult{}, err
 		}
@@ -175,8 +204,13 @@ func (uc *CreateCheckoutUseCase) createOrJoin(
 	ids []int64,
 	now time.Time,
 	matches func(sale.CheckoutIntent) bool,
+	kind string,
+	chargeTotal int64,
+	presaleItems []sale.ProductItem,
+	presaleTotal, presalePaid int64,
+	checkoutProductItems []sale.ProductItem,
 ) (sale.CheckoutIntent, error) {
-	checkout, err := uc.newCheckout(ctx, input, cart, ids, now)
+	checkout, err := uc.newCheckout(ctx, input, cart, ids, now, kind, chargeTotal, presaleItems, presaleTotal, presalePaid, checkoutProductItems)
 	if !errors.Is(err, sale.ErrCheckoutConflict) {
 		return checkout, err
 	}
@@ -196,11 +230,17 @@ func (uc *CreateCheckoutUseCase) newCheckout(
 	cart pricedCart,
 	ids []int64,
 	now time.Time,
+	kind string,
+	chargeTotal int64,
+	presaleItems []sale.ProductItem,
+	presaleTotal, presalePaid int64,
+	checkoutProductItems []sale.ProductItem,
 ) (sale.CheckoutIntent, error) {
 	intent := sale.CheckoutIntent{
 		Reference:      newPaymentReference(now),
 		UserID:         input.UserID,
-		TotalCOP:       cart.totalCOP,
+		Kind:           kind,
+		TotalCOP:       chargeTotal,
 		TotalUSD:       cart.totalUSD,
 		ShippingCOP:    cart.shippingCOP,
 		ShippingUSD:    cart.shippingUSD,
@@ -213,8 +253,11 @@ func (uc *CreateCheckoutUseCase) newCheckout(
 		ReservationIDs: ids,
 		ExpiresAt:      now.Add(time.Duration(uc.holdMinutes) * time.Minute),
 
-		ProductItems:          cart.productItems,
+		ProductItems:          checkoutProductItems,
 		ProductReservationIDs: input.ProductReservationIDs,
+		PresaleItems:          presaleItems,
+		PresaleTotalCOP:       presaleTotal,
+		PresalePaidCOP:        presalePaid,
 	}
 	return uc.sales.CreateCheckout(ctx, intent)
 }

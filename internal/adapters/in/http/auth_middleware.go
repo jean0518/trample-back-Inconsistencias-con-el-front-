@@ -149,7 +149,7 @@ func (m *AuthMiddleware) RequireRole(roles ...string) func(http.Handler) http.Ha
 }
 
 // RequireStaff deja pasar a cualquier rol de staff (todo lo que no sea
-// "customer"); los paneles asignados en admin_user_panels deciden después
+// "customer"); los paneles asignados en user_panels deciden después
 // qué secciones puede ver. Cubre también roles personalizados.
 func (m *AuthMiddleware) RequireStaff(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

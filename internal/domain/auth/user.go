@@ -26,7 +26,7 @@ const (
 	RolePersonalizado  = "personalizado"
 )
 
-// Estado del staff en admin_users. Desactivar no borra: conserva el historial
+// Estado del staff en users. Desactivar no borra: conserva el historial
 // (ventas, listings) y solo bloquea el acceso al panel.
 const (
 	StatusActive   = "active"
@@ -59,8 +59,8 @@ type User struct {
 	Role        string
 	Permissions []string
 
-	// Status del staff en admin_users ("active" | "inactive"). Los clientes
-	// no tienen registro ahí; para ellos queda vacío y se consideran activos.
+	// Status del usuario ("active" | "inactive"). Los clientes también lo tienen
+	// y por defecto están activos.
 	Status string
 
 	// IsDirectAdmin identifica a los administradores originales, no a los

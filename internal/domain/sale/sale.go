@@ -16,6 +16,7 @@ var ErrOrderNotEditable = errors.New("el pedido no se puede editar en su estado 
 var ErrCreditNotFound = errors.New("no existe ese crédito en tienda")
 var ErrCreditExists = errors.New("el pedido ya tiene un crédito en tienda")
 var ErrCreditNotOpen = errors.New("el crédito ya está cerrado")
+var ErrCreditNotEligible = errors.New("el pedido tiene productos que no están habilitados para crédito")
 var ErrCreditPayment = errors.New("el abono no es válido para el saldo del crédito")
 
 // ErrEmailNotVerified se devuelve cuando el cliente intenta comprar sin haber
@@ -44,6 +45,9 @@ var ErrNotShippable = errors.New("el pedido no se puede despachar en su estado a
 // tiene las unidades que se iban a vender (alguien editó el inventario mientras
 // la carta estaba reservada).
 var ErrInsufficientStock = errors.New("uno o más artículos ya no tienen stock suficiente")
+var ErrUserLimitExceeded = errors.New("superaste el límite de unidades por usuario de una preventa")
+var ErrPartialPaymentTooLow = errors.New("el abono debe ser al menos el 50% del valor de la preventa")
+var ErrPartialPaymentInvalid = errors.New("el abono parcial no es válido para este carrito")
 
 // ErrCheckoutConflict se devuelve cuando ya existe un pago abierto para el
 // usuario y no corresponde a este carrito (dos "Pagar" simultáneos).
@@ -60,6 +64,9 @@ const (
 	PaymentStore = "tienda"
 	// PaymentCredit identifica una venta entregada a crédito en tienda.
 	PaymentCredit = "credito"
+	// PaymentMixed identifica una venta completada con abono online + abonos
+	// en tienda.
+	PaymentMixed = "mixto"
 
 	// Estados de una venta. Una venta solo existe cuando el pago entró
 	// (`paid`), así sea en efectivo, por transferencia o aprobado por la
@@ -149,6 +156,9 @@ type Sale struct {
 	// Credit es la cuenta por cobrar asociada al pedido, si la tiene. Se carga al
 	// consultar; no se guarda en la fila de sales.
 	Credit *StoreCredit
+	// CreditEligible indica si la recogida puede entregarse a crédito: todos los
+	// productos del pedido deben estar marcados. Se calcula al consultar.
+	CreditEligible bool
 	// JustCreated es true solo en la llamada que creó el pedido (no se guarda):
 	// permite avisar al cliente una sola vez aunque el pago llegue por varias vías.
 	JustCreated bool
@@ -230,7 +240,13 @@ type CheckoutIntent struct {
 	// ProductItems y ProductReservationIDs son lo mismo para los productos.
 	ProductItems          []ProductItem
 	ProductReservationIDs []int64
-	Status                string
+	// Kind distingue una venta completa de un abono inicial de preventa.
+	Kind                 string
+	PresaleItems         []ProductItem
+	PresaleTotalCOP      int64
+	PresalePaidCOP       int64
+	PresaleReservationID int64
+	Status               string
 	// SaleID es el pedido creado al aprobarse el pago; 0 mientras no exista.
 	SaleID        int64
 	BoldPaymentID string
@@ -265,8 +281,9 @@ type PaymentStatus struct {
 	// refleja en Status: un intento rechazado deja el checkout abierto (el cliente
 	// puede reintentar con otra tarjeta), pero el frontend necesita saber que el
 	// intento falló. Vacío si no aporta nada.
-	GatewayStatus string
-	Sale          *Sale
+	GatewayStatus      string
+	Sale               *Sale
+	PresaleReservation *PresaleReservation
 }
 
 // ConfirmInput describe los datos necesarios para registrar una venta local.
@@ -278,6 +295,9 @@ type ConfirmInput struct {
 	Phone         string
 	PaymentMethod string
 	IsAdmin       bool
+	// PresaleDepositCOP, si no es nil, pide un checkout de abono parcial de
+	// preventa por ese monto (solo pago en línea).
+	PresaleDepositCOP *int64
 	// ProductReservationIDs son las reservas de productos del carrito que se
 	// pagan junto con las cartas (el módulo de productos tiene carrito propio).
 	ProductReservationIDs []int64
@@ -346,4 +366,62 @@ type StageCounts struct {
 	Closed    StageCount `json:"closed"`
 	Cancelled StageCount `json:"cancelled"`
 	Credit    StageCount `json:"credit"`
+}
+
+// ---------- Reservas de preventa con pago parcial (F-06) ----------
+
+const (
+	PresaleReservationOpen      = "open"
+	PresaleReservationConverted = "converted"
+	PresaleReservationCancelled = "cancelled"
+
+	CheckoutKindSale           = "sale"
+	CheckoutKindPresaleDeposit = "presale_deposit"
+)
+
+type PresaleItem struct {
+	ID            int64  `json:"id"`
+	ReservationID int64  `json:"reservation_id"`
+	ProductID     int64  `json:"product_id"`
+	Title         string `json:"title"`
+	Quantity      int    `json:"quantity"`
+	PriceCOP      int64  `json:"price_cop"`
+	LineTotalCOP  int64  `json:"line_total_cop"`
+}
+
+type PresalePayment struct {
+	ID            int64  `json:"id"`
+	ReservationID int64  `json:"reservation_id"`
+	AmountCOP     int64  `json:"amount_cop"`
+	Method        string `json:"method"`
+	Reference     string `json:"reference,omitempty"`
+	CreatedBy     string `json:"created_by,omitempty"`
+	CreatedAt     string `json:"created_at"`
+}
+
+type PresaleReservation struct {
+	ID              int64            `json:"id"`
+	UserID          string           `json:"user_id,omitempty"`
+	CustomerName    string           `json:"customer_name,omitempty"`
+	CustomerEmail   string           `json:"customer_email,omitempty"`
+	Status          string           `json:"status"`
+	TotalCOP        int64            `json:"total_cop"`
+	PaidCOP         int64            `json:"paid_cop"`
+	BalanceCOP      int64            `json:"balance_cop"`
+	Fulfillment     string           `json:"fulfillment,omitempty"`
+	Address         string           `json:"address,omitempty"`
+	City            string           `json:"city,omitempty"`
+	Phone           string           `json:"phone,omitempty"`
+	ShippingCOP     int64            `json:"shipping_cop,omitempty"`
+	ConvertedSaleID int64            `json:"converted_sale_id,omitempty"`
+	CreatedAt       string           `json:"created_at"`
+	Items           []PresaleItem    `json:"items"`
+	Payments        []PresalePayment `json:"payments,omitempty"`
+}
+
+// PaymentApproval es el resultado de aprobar un pago: una venta normal o una
+// reserva de preventa cuando el checkout era un abono parcial.
+type PaymentApproval struct {
+	Sale               *Sale
+	PresaleReservation *PresaleReservation
 }

@@ -42,8 +42,8 @@ const inventoryListingSelect = `
 	FROM inventory_listings il
 	JOIN card_variants cv ON cv.id = il.variant_id
 	JOIN cards c ON c.id = cv.card_id
-	JOIN games g ON g.id = c.game_id
 	JOIN expansions e ON e.id = c.expansion_id
+	JOIN games g ON g.id = e.game_id
 	LEFT JOIN owners o ON o.id = il.owner_id
 	LEFT JOIN users u ON u.id = il.seller_id
 `
@@ -53,9 +53,9 @@ func scanListingRows(rows pgx.Rows) ([]listing.Listing, error) {
 	for rows.Next() {
 		var l listing.Listing
 		if err := rows.Scan(
-&l.ID, &l.SellerID, &l.VariantID, &l.OwnerID,
-		&l.GameName, &l.GameCode,
-		&l.CardID, &l.ExternalID, &l.CardNumber,
+			&l.ID, &l.SellerID, &l.VariantID, &l.OwnerID,
+			&l.GameName, &l.GameCode,
+			&l.CardID, &l.ExternalID, &l.CardNumber,
 			&l.CardName, &l.CardImage, &l.ExpansionName, &l.VariantName,
 			&l.OwnerName, &l.SellerName,
 			&l.Quantity, &l.PriceUSD, &l.PriceCOP,

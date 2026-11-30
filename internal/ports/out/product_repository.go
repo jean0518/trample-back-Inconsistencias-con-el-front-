@@ -19,6 +19,8 @@ type ProductRepository interface {
 	// vacío = no cambiar. Las categorías que no son del juego de un producto se
 	// omiten para ese producto y su id se devuelve en Skipped.
 	BulkUpdate(ctx context.Context, in product.BulkUpdate) (product.BulkResult, error)
+	// ConvertPresales pasa a venta general las preventas indicadas.
+	ConvertPresales(ctx context.Context, ids []int64) (int, error)
 	// Delete borra el producto y sus fotos. Devuelve product.ErrHasSales si ya
 	// se vendió: el historial de ventas no se toca nunca.
 	Delete(ctx context.Context, id int64) error
@@ -32,12 +34,9 @@ type ProductRepository interface {
 	// AddImageURL añade una foto que apunta a una URL externa. Devuelve
 	// product.ErrTooManyImages si ya tiene 5.
 	AddImageURL(ctx context.Context, productID int64, url string) (product.Image, error)
-	// AddImageUpload guarda los bytes (bucket de Supabase o base) y añade la
-	// foto. Mismo límite de 5.
+	// AddImageUpload sube la foto al almacenamiento y añade la URL. Mismo
+	// límite de 5.
 	AddImageUpload(ctx context.Context, productID int64, upload catalog.ImageUpload) (product.Image, error)
 	// RemoveImage quita una foto del producto y reordena las restantes.
 	RemoveImage(ctx context.Context, productID, imageID int64) error
-	// GetImage devuelve los bytes de una foto guardada en la base, para servirla
-	// desde /product-images/{id}.
-	GetImage(ctx context.Context, id int64) (contentType string, content []byte, err error)
 }

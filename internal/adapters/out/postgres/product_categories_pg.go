@@ -11,14 +11,8 @@ import (
 	"trample-back/internal/domain/product"
 )
 
-// Asignación y filtro de categorías de los productos. Las categorías son por
-// juego (category_groups.game_id), mientras products.game guarda el código del
-// juego, así que el cruce se hace por código normalizado.
-
-// normalizedProductGameSQL es el código de juego del producto en la forma de
-// games.code en minúsculas, con el alias histórico magic → mtg.
-const normalizedProductGameSQL = `CASE WHEN LOWER(TRIM(COALESCE(p.game, ''))) = 'magic' THEN 'mtg'
-	ELSE LOWER(TRIM(COALESCE(p.game, ''))) END`
+// Asignación y filtro de categorías de los productos. Las categorías y los
+// productos comparten el juego mediante games.id.
 
 // categoryRefsTx lee lo necesario para validar una asignación.
 func categoryRefsTx(ctx context.Context, tx pgx.Tx, ids []int64) ([]product.CategoryRef, error) {
@@ -71,13 +65,14 @@ func replaceProductCategoriesTx(ctx context.Context, tx pgx.Tx, productID int64,
 func pruneForeignCategoriesTx(ctx context.Context, tx pgx.Tx, productIDs []int64) error {
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM product_categories pc
-		 USING products p, categories c, category_groups g, games gm
+		 USING products p, categories c, category_groups g, games pg, games cg
 		 WHERE pc.product_id = ANY($1)
 		   AND p.id = pc.product_id
 		   AND c.id = pc.category_id
 		   AND g.id = c.group_id
-		   AND gm.id = g.game_id
-		   AND LOWER(gm.code) <> `+normalizedProductGameSQL, productIDs); err != nil {
+		   AND pg.id = p.game_id
+		   AND cg.id = g.game_id
+		   AND LOWER(pg.code) <> LOWER(cg.code)`, productIDs); err != nil {
 		return fmt.Errorf("quitar categorías de otro juego: %w", err)
 	}
 	return nil
@@ -95,7 +90,7 @@ func bulkCategoriesTx(ctx context.Context, tx pgx.Tx, ids, add, remove []int64) 
 		}
 	}
 
-	rows, err := tx.Query(ctx, `SELECT p.id, `+normalizedProductGameSQL+` FROM products p WHERE p.id = ANY($1) ORDER BY p.id FOR UPDATE`, ids)
+	rows, err := tx.Query(ctx, `SELECT p.id, LOWER(gm.code) FROM products p JOIN games gm ON gm.id = p.game_id WHERE p.id = ANY($1) ORDER BY p.id FOR UPDATE OF p`, ids)
 	if err != nil {
 		return 0, nil, fmt.Errorf("leer productos: %w", err)
 	}

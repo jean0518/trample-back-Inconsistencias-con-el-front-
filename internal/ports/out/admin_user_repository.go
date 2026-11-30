@@ -6,8 +6,8 @@ import (
 )
 
 // AdminUserRepository gestiona el staff (usuarios creados por el admin).
-// Los clientes viven únicamente en users; el staff vive en admin_users y
-// sus paneles de acceso en admin_user_panels.
+// Los clientes y el staff viven en users; los paneles de acceso del staff
+// viven en user_panels.
 type AdminUserRepository interface {
 	// CreateStaff crea el usuario base y su registro de staff + paneles.
 	CreateStaff(ctx context.Context, user auth.User, createdBy string) (auth.User, error)

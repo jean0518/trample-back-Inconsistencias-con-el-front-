@@ -64,16 +64,26 @@ func (uc *CheckPaymentStatusUseCase) Execute(ctx context.Context, userID, refere
 
 	status := sale.PaymentStatus{Reference: reference, Status: checkout.Status}
 
-	// El pago ya entró y el pedido ya existe: no hay nada que consultar.
-	if checkout.Status == sale.CheckoutPaid && checkout.SaleID != 0 {
-		s, err := uc.sales.FindByID(ctx, checkout.SaleID)
-		if err != nil {
-			if errors.Is(err, sale.ErrPaymentNotFound) {
-				return status, nil
+	// El pago ya entró: la venta o la reserva de preventa ya existen.
+	if checkout.Status == sale.CheckoutPaid && (checkout.SaleID != 0 || checkout.PresaleReservationID != 0) {
+		if checkout.SaleID != 0 {
+			s, err := uc.sales.FindByID(ctx, checkout.SaleID)
+			if err != nil && !errors.Is(err, sale.ErrPaymentNotFound) {
+				return sale.PaymentStatus{}, err
 			}
-			return sale.PaymentStatus{}, err
+			if err == nil {
+				status.Sale = &s
+			}
 		}
-		status.Sale = &s
+		if checkout.PresaleReservationID != 0 {
+			res, err := uc.sales.FindPresaleReservationByID(ctx, checkout.PresaleReservationID)
+			if err != nil && !errors.Is(err, sale.ErrPaymentNotFound) {
+				return sale.PaymentStatus{}, err
+			}
+			if err == nil {
+				status.PresaleReservation = &res
+			}
+		}
 		return status, nil
 	}
 
@@ -97,7 +107,7 @@ func (uc *CheckPaymentStatusUseCase) Execute(ctx context.Context, userID, refere
 		// El pedido se crea aunque el cliente cierre la pestaña a mitad de la
 		// petición: cancelar el contexto revertiría la transacción con el dinero ya
 		// cobrado.
-		created, err := uc.sales.ApprovePayment(context.WithoutCancel(ctx), reference, tx.PaymentID, tx.AmountCOP)
+		approval, err := uc.sales.ApprovePayment(context.WithoutCancel(ctx), reference, tx.PaymentID, tx.AmountCOP)
 		if err != nil {
 			// RN-CAR-03: el stock se agotó entre abrir el pago y aprobarse. No se
 			// crea pedido; el checkout queda rechazado y se informa al cliente.
@@ -106,9 +116,11 @@ func (uc *CheckPaymentStatusUseCase) Execute(ctx context.Context, userID, refere
 			}
 			return sale.PaymentStatus{}, err
 		}
-		logIfNeedsReview(created)
-		uc.notifier.OrderConfirmed(created)
-		return sale.PaymentStatus{Reference: reference, Status: sale.CheckoutPaid, Sale: &created}, nil
+		if approval.Sale != nil {
+			logIfNeedsReview(*approval.Sale)
+			uc.notifier.OrderConfirmed(*approval.Sale)
+		}
+		return sale.PaymentStatus{Reference: reference, Status: sale.CheckoutPaid, Sale: approval.Sale, PresaleReservation: approval.PresaleReservation}, nil
 	case payment.StatusRejected, payment.StatusFailed:
 		// Un intento rechazado NO cierra el checkout: el cliente puede reintentar
 		// con otra tarjeta en el mismo pago, y si se liberara el stock aquí, un pago
@@ -225,7 +237,7 @@ func (uc *ProcessPaymentEventUseCase) apply(ctx context.Context, evt payment.Eve
 		if paid == 0 {
 			paid = evt.AmountCOP
 		}
-		created, err := uc.sales.ApprovePayment(ctx, evt.Reference, paymentID, paid)
+		approval, err := uc.sales.ApprovePayment(ctx, evt.Reference, paymentID, paid)
 		if err != nil {
 			// RN-CAR-03: sin stock no hay pedido. El checkout ya quedó rechazado;
 			// se responde como evento procesado para que la pasarela no reintente.
@@ -236,8 +248,10 @@ func (uc *ProcessPaymentEventUseCase) apply(ctx context.Context, evt payment.Eve
 			}
 			return fmt.Errorf("aprobar pago de %s: %w", evt.Reference, err)
 		}
-		logIfNeedsReview(created)
-		uc.notifier.OrderConfirmed(created)
+		if approval.Sale != nil {
+			logIfNeedsReview(*approval.Sale)
+			uc.notifier.OrderConfirmed(*approval.Sale)
+		}
 	case EventSaleRejected:
 		// Un intento rechazado no cierra el checkout: el cliente puede reintentar
 		// con otra tarjeta y el stock sigue retenido hasta que venza. Liberarlo aquí

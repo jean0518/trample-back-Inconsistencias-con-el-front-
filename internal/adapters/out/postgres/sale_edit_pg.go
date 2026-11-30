@@ -256,8 +256,8 @@ func updateOrderCardsTx(ctx context.Context, tx pgx.Tx, saleID int64, inputs []s
 			  FROM inventory_listings il
 			  JOIN card_variants cv ON cv.id = il.variant_id
 			  JOIN cards c ON c.id = cv.card_id
-			  JOIN games g ON g.id = c.game_id
 			  JOIN expansions e ON e.id = c.expansion_id
+			  JOIN games g ON g.id = e.game_id
 			  LEFT JOIN owners o ON o.id = il.owner_id
 			 WHERE il.id = $2
 		`, saleID, *in.ListingID, in.Quantity, in.PriceCOP, in.PriceUSD); err != nil {

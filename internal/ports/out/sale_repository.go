@@ -42,7 +42,17 @@ type SaleRepository interface {
 	// llegó en condiciones normales: el checkout ya no estaba abierto (expiró,
 	// falló o se reemplazó), el stock ya se había liberado, o `paidCOP` (el monto
 	// que la pasarela cobró, 0 si se desconoce) no coincide con el total del pedido.
-	ApprovePayment(ctx context.Context, reference, paymentID string, paidCOP int64) (sale.Sale, error)
+	ApprovePayment(ctx context.Context, reference, paymentID string, paidCOP int64) (sale.PaymentApproval, error)
+	// FindPresaleReservationByID devuelve una reserva de preventa con sus
+	// líneas y abonos.
+	FindPresaleReservationByID(ctx context.Context, id int64) (sale.PresaleReservation, error)
+	// ListPresaleReservationsByUser lista las reservas del cliente.
+	ListPresaleReservationsByUser(ctx context.Context, userID string) ([]sale.PresaleReservation, error)
+	// ListPresaleReservations lista las reservas para el panel admin.
+	ListPresaleReservations(ctx context.Context, limit, offset int) ([]sale.PresaleReservation, error)
+	// RegisterPresalePayment registra un abono en tienda y convierte la reserva
+	// en venta al completar el saldo.
+	RegisterPresalePayment(ctx context.Context, id, amountCOP int64, method, createdBy string) (sale.PresaleReservation, error)
 	// RejectPayment marca el checkout como fallido y libera sus reservas para
 	// que el stock vuelva a estar disponible. Nunca crea una venta.
 	RejectPayment(ctx context.Context, reference string) (sale.CheckoutIntent, error)

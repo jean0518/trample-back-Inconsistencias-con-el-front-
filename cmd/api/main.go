@@ -23,6 +23,7 @@ import (
 	"trample-back/internal/adapters/out/bold"
 	"trample-back/internal/adapters/out/email"
 	"trample-back/internal/adapters/out/postgres"
+	s3storage "trample-back/internal/adapters/out/s3"
 	"trample-back/internal/adapters/out/scrydex"
 	"trample-back/internal/adapters/out/supabase"
 	"trample-back/internal/adapters/out/telegram"
@@ -99,10 +100,18 @@ func main() {
 	// Alta de inventario desde el panel: el alta manual de cartas y el botón "+"
 	// que crea una expansión sin pasar por Scrydex.
 	manualCardRepo := postgres.NewManualCardRepositoryPG(pool)
-	// Las imágenes van a Supabase Storage si hay bucket configurado; si falta
-	// alguna variable, storage queda nil y los frontales se guardan en la base
-	// como hasta ahora, para que el arranque no dependa del bucket.
+	// Las imágenes van a S3 si está configurado (Cloudflare R2, B2, MinIO);
+	// si no, a Supabase Storage; y si tampoco hay bucket, quedan en la base
+	// como fallback para que el arranque nunca dependa del storage.
 	imageStorage := supabase.NewStorage(cfg.SupabaseURL, cfg.SupabaseServiceRoleKey, cfg.SupabaseStorageBucket)
+	if s3 := s3storage.NewStorage(
+		cfg.S3Endpoint, cfg.S3Region, cfg.S3Bucket,
+		cfg.S3AccessKeyID, cfg.S3SecretAccessKey, cfg.S3PublicBaseURL,
+		cfg.S3ForcePathStyle,
+	); s3 != nil {
+		imageStorage = s3
+		log.Info("imágenes en almacenamiento S3")
+	}
 	cardImageRepo := postgres.NewCardImageRepositoryPG(pool, imageStorage)
 	manualListingUC := appCatalog.NewManualListingUseCase(manualCardRepo, listingRepo, ownerRepo, cardImageRepo, trmClient)
 	newExpansionUC := appCatalog.NewNewExpansionUseCase(expansionRepo)
@@ -197,11 +206,10 @@ func main() {
 		AdminUsers:        httpadapter.NewAdminUserHandler(createAdminUC, listAdminsUC, updateAdminUserUC, deleteAdminUC, panelsListUC),
 		AdminReservations: httpadapter.NewAdminReservationHandler(adminReservationsUC),
 		Cart:              httpadapter.NewCartHandler(cartUC),
-		Sales:             httpadapter.NewSaleHandler(confirmSaleUC, createCheckoutUC, listSalesUC, statsSalesUC, checkPaymentUC, pickupOrdersUC, fulfillmentUC, adminOrdersUC, storeCreditsUC),
+		Sales:             httpadapter.NewSaleHandler(confirmSaleUC, createCheckoutUC, listSalesUC, statsSalesUC, checkPaymentUC, pickupOrdersUC, fulfillmentUC, adminOrdersUC, storeCreditsUC, saleRepo),
 		Dashboard:         httpadapter.NewDashboardHandler(dashboardSummaryUC, salesBreakdownUC),
 		Inventory:         httpadapter.NewInventoryHandler(manualListingUC, newExpansionUC),
-		CardImages:        httpadapter.NewCardImageHandler(cardImageRepo),
-		Products:          httpadapter.NewProductHandler(manageProductsUC, queryProductsUC, productRepo),
+		Products:          httpadapter.NewProductHandler(manageProductsUC, queryProductsUC),
 		ProductCart:       httpadapter.NewProductCartHandler(productCartUC),
 		Categories:        httpadapter.NewCategoryHandler(categoriesUC),
 		AuthMiddleware:    authMiddleware,

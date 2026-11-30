@@ -35,6 +35,11 @@ const (
 	StatusActive = "active"
 	StatusHidden = "hidden"
 
+	// Tipos de producto. La preventa permite límite por usuario y fecha de
+	// inicio; la venta general no tiene límite.
+	SaleTypeGeneral = "general"
+	SaleTypePresale = "presale"
+
 	// Códigos base de los juegos conocidos. La lista de juegos vive en la tabla
 	// `games` y el admin puede crear más: estas constantes solo documentan los
 	// históricos y se usan en pruebas.
@@ -42,7 +47,7 @@ const (
 	GamePokemon   = "pokemon"
 	GameRiftbound = "riftbound"
 
-	// maxGameCodeLength acota el código que se guarda en products.game.
+	// maxGameCodeLength acota el código de juego usado al crear/editar productos.
 	maxGameCodeLength = 32
 )
 
@@ -71,6 +76,7 @@ var (
 	ErrTooManyImages     = fmt.Errorf("un producto admite máximo %d fotos", MaxImages)
 	ErrHasSales          = errors.New("el producto tiene ventas: ocúltalo en vez de borrarlo")
 	ErrInsufficientStock = errors.New("stock insuficiente para reservar")
+	ErrUserLimitExceeded = errors.New("límite de unidades por usuario alcanzado")
 	ErrHidden            = errors.New("el producto no está disponible")
 	// ErrImageAttachment indica que el producto se guardó pero alguna foto no.
 	// Es un caso aparte de propósito: el alta no es idempotente (dos productos
@@ -100,8 +106,17 @@ type Product struct {
 	Language string
 	// Game clasifica el producto por juego (magic, pokemon, riftbound). Vacío
 	// significa sin especificar.
-	Game   string
-	Images []Image
+	Game string
+	// SaleType es "general" o "presale". PresaleStartAt y UserLimit solo
+	// aplican a las preventas. PresaleConvertedAt queda como historial cuando
+	// se pasa manualmente a venta general.
+	SaleType             string
+	PresaleStartAt       *time.Time
+	UserLimit            *int
+	AllowsPartialPayment bool
+	AllowsStoreCredit    bool
+	PresaleConvertedAt   *time.Time
+	Images               []Image
 	// Categories son las categorías del juego asignadas, ordenadas por grupo.
 	Categories []ProductCategory
 	CreatedAt  time.Time
@@ -130,6 +145,16 @@ type Input struct {
 	Stock       int
 	Language    string
 	Game        string
+	// SaleType vacío equivale a venta general.
+	SaleType       string
+	PresaleStartAt *time.Time
+	// UserLimit nil = sin límite. Solo se usa en preventas.
+	UserLimit *int
+	// AllowsPartialPayment solo puede activarse en preventas.
+	AllowsPartialPayment bool
+	// AllowsStoreCredit marca que una recogida de este producto se puede
+	// entregar a crédito en tienda.
+	AllowsStoreCredit bool
 	// CategoryIDs reemplaza el conjunto completo de categorías. nil = no se
 	// tocan (en la edición solo se quitan las que dejen de ser del juego).
 	CategoryIDs *[]int64
@@ -141,6 +166,26 @@ func (in Input) Validate() (Input, error) {
 	in.Description = strings.TrimSpace(in.Description)
 	in.Game = NormalizeGameCode(in.Game)
 	in.Language = strings.TrimSpace(in.Language)
+	if in.SaleType == "" {
+		in.SaleType = SaleTypeGeneral
+	}
+	if !ValidSaleType(in.SaleType) {
+		return in, fmt.Errorf("tipo de producto inválido: usa %q o %q", SaleTypeGeneral, SaleTypePresale)
+	}
+	if in.SaleType == SaleTypeGeneral {
+		in.PresaleStartAt = nil
+		in.UserLimit = nil
+		in.AllowsPartialPayment = false
+	} else {
+		// Toda preventa acepta abono parcial: no es una opción del admin.
+		in.AllowsPartialPayment = true
+		if in.PresaleStartAt == nil {
+			return in, errors.New("la fecha de inicio es requerida para una preventa")
+		}
+		if in.UserLimit != nil && (*in.UserLimit <= 0 || *in.UserLimit > MaxStock) {
+			return in, fmt.Errorf("el límite por usuario debe ser mayor a 0 y menor o igual a %d", MaxStock)
+		}
+	}
 
 	if !ValidGame(in.Game) {
 		return in, fmt.Errorf("el código de juego no es válido: usa minúsculas, números, guion o guion bajo (máximo %d caracteres)", maxGameCodeLength)
@@ -198,6 +243,11 @@ func ValidStatus(status string) bool {
 	return status == StatusActive || status == StatusHidden
 }
 
+// ValidSaleType indica si el tipo de producto es uno de los dos admitidos.
+func ValidSaleType(saleType string) bool {
+	return saleType == SaleTypeGeneral || saleType == SaleTypePresale
+}
+
 // ValidGame valida la forma del código de juego. Vacío es válido y significa
 // "sin especificar". La existencia del juego se comprueba en la capa de
 // aplicación contra la tabla games, porque el admin puede crear juegos nuevos.
@@ -222,6 +272,11 @@ type ListFilter struct {
 	// SoldOut filtra por disponibilidad. nil = sin filtro; true = agotados;
 	// false = con stock.
 	SoldOut *bool
+	// SaleType filtra por tipo de producto (general | presale).
+	SaleType string
+	// MinPrice y MaxPrice filtran por precio final en COP. 0 = sin límite.
+	MinPrice int64
+	MaxPrice int64
 	// Sort ordena el listado: relevance (por defecto), price-asc, price-desc,
 	// name o newest.
 	Sort string

@@ -13,7 +13,9 @@ type ListCardsParams struct {
 	Rarity      string
 	OwnerID     int64
 	Language    string
+	MinPrice    int64
 	MaxPrice    int64
+	Finish      string
 	Sort        string
 	CardID      int64
 	Page        int

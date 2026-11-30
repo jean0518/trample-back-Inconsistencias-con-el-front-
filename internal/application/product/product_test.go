@@ -25,7 +25,7 @@ func newFakeRepo() *fakeRepo {
 
 func (f *fakeRepo) Create(_ context.Context, _ string, in product.Input, status string) (product.Product, error) {
 	f.nextID++
-	p := &product.Product{ID: f.nextID, Title: in.Title, Description: in.Description, PriceCOP: in.PriceCOP, Stock: in.Stock, Status: status, Language: in.Language, Game: in.Game}
+	p := &product.Product{ID: f.nextID, Title: in.Title, Description: in.Description, PriceCOP: in.PriceCOP, Stock: in.Stock, Status: status, Language: in.Language, Game: in.Game, SaleType: in.SaleType, PresaleStartAt: in.PresaleStartAt, UserLimit: in.UserLimit}
 	f.products[p.ID] = p
 	return *p, nil
 }
@@ -36,7 +36,20 @@ func (f *fakeRepo) Update(_ context.Context, id int64, in product.Input) (produc
 	}
 	p.Title, p.Description, p.PriceCOP, p.Stock = in.Title, in.Description, in.PriceCOP, in.Stock
 	p.Language, p.Game = in.Language, in.Game
+	p.SaleType, p.PresaleStartAt, p.UserLimit = in.SaleType, in.PresaleStartAt, in.UserLimit
 	return *p, nil
+}
+func (f *fakeRepo) ConvertPresales(_ context.Context, ids []int64) (int, error) {
+	updated := 0
+	for _, id := range ids {
+		p, ok := f.products[id]
+		if !ok || p.SaleType != product.SaleTypePresale {
+			continue
+		}
+		p.SaleType = product.SaleTypeGeneral
+		updated++
+	}
+	return updated, nil
 }
 func (f *fakeRepo) SetStatus(_ context.Context, id int64, status string) (product.Product, error) {
 	p, ok := f.products[id]

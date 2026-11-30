@@ -206,18 +206,19 @@ func (f *fakeSales) CloseOpenCheckouts(_ context.Context, userID string) (int64,
 	return n, nil
 }
 
-func (f *fakeSales) ApprovePayment(_ context.Context, reference, paymentID string, paidCOP int64) (sale.Sale, error) {
+func (f *fakeSales) ApprovePayment(_ context.Context, reference, paymentID string, paidCOP int64) (sale.PaymentApproval, error) {
 	f.approveRefs = append(f.approveRefs, reference)
 	f.paidAmounts = append(f.paidAmounts, paidCOP)
 	if f.approveErr != nil {
-		return sale.Sale{}, f.approveErr
+		return sale.PaymentApproval{}, f.approveErr
 	}
 	c, ok := f.checkouts[reference]
 	if !ok {
-		return sale.Sale{}, sale.ErrPaymentNotFound
+		return sale.PaymentApproval{}, sale.ErrPaymentNotFound
 	}
 	if c.Status == sale.CheckoutPaid && c.SaleID != 0 {
-		return f.sales[c.SaleID], nil
+		s := f.sales[c.SaleID]
+		return sale.PaymentApproval{Sale: &s}, nil
 	}
 	f.nextSaleID++
 	s := sale.Sale{
@@ -241,7 +242,20 @@ func (f *fakeSales) ApprovePayment(_ context.Context, reference, paymentID strin
 	s.JustCreated = true
 	c.BoldPaymentID = paymentID
 	f.checkouts[reference] = c
-	return s, nil
+	return sale.PaymentApproval{Sale: &s}, nil
+}
+
+func (f *fakeSales) FindPresaleReservationByID(context.Context, int64) (sale.PresaleReservation, error) {
+	return sale.PresaleReservation{}, sale.ErrPaymentNotFound
+}
+func (f *fakeSales) ListPresaleReservationsByUser(context.Context, string) ([]sale.PresaleReservation, error) {
+	return nil, nil
+}
+func (f *fakeSales) ListPresaleReservations(context.Context, int, int) ([]sale.PresaleReservation, error) {
+	return nil, nil
+}
+func (f *fakeSales) RegisterPresalePayment(context.Context, int64, int64, string, string) (sale.PresaleReservation, error) {
+	return sale.PresaleReservation{}, sale.ErrPaymentNotFound
 }
 
 func (f *fakeSales) RejectPayment(_ context.Context, reference string) (sale.CheckoutIntent, error) {

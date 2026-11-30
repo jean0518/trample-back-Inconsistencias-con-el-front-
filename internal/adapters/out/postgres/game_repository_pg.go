@@ -30,7 +30,9 @@ func scanGame(row pgx.Row) (catalog.Game, error) {
 }
 
 func (r *GameRepository) ListGames(ctx context.Context) ([]catalog.Game, error) {
-	rows, err := r.db.Query(ctx, `SELECT `+gameColumns+` FROM games WHERE COALESCE(active,true)=true ORDER BY id`)
+	// El listado público incluye conteos para que el menú pueda mostrar solo
+	// los juegos con cartas o productos, sin consultas adicionales.
+	rows, err := r.db.Query(ctx, `SELECT `+adminGameColumns+` FROM games g WHERE COALESCE(g.active,true)=true ORDER BY g.id`)
 	if err != nil {
 		return nil, fmt.Errorf("listar juegos: %w", err)
 	}
@@ -38,7 +40,7 @@ func (r *GameRepository) ListGames(ctx context.Context) ([]catalog.Game, error) 
 
 	var games []catalog.Game
 	for rows.Next() {
-		g, err := scanGame(rows)
+		g, err := scanAdminGame(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -49,15 +51,14 @@ func (r *GameRepository) ListGames(ctx context.Context) ([]catalog.Game, error) 
 
 const adminGameColumns = `g.id, g.code, g.name, COALESCE(g.short_name,''), COALESCE(g.accent,''), COALESCE(g.tagline,''),
 	COALESCE(g.icon_url,''), COALESCE(g.logo_url,''), g.icon_image_id, g.logo_image_id, COALESCE(g.has_cards,true), COALESCE(g.active,true),
-	(SELECT count(*) FROM products p
-	  WHERE LOWER(TRIM(p.game)) = LOWER(TRIM(g.code))
-	     OR (LOWER(TRIM(g.code)) = 'mtg' AND LOWER(TRIM(p.game)) = 'magic'))::bigint,
+	(SELECT count(*) FROM products p WHERE p.game_id = g.id)::bigint,
 	(SELECT count(DISTINCT c.id)
 	   FROM cards c
+	   JOIN expansions ce ON ce.id = c.expansion_id
 	   JOIN card_variants cv ON cv.card_id = c.id
 	   JOIN inventory_listings l ON l.variant_id = cv.id
-	  WHERE c.game_id = g.id AND l.status = 'active' AND l.quantity > 0)::bigint,
-	(SELECT count(*) FROM cards c WHERE c.game_id = g.id)::bigint,
+	  WHERE ce.game_id = g.id AND l.status = 'active' AND l.quantity > 0)::bigint,
+	(SELECT count(*) FROM cards c JOIN expansions ce ON ce.id = c.expansion_id WHERE ce.game_id = g.id)::bigint,
 	(SELECT count(*) FROM expansions e WHERE e.game_id = g.id)::bigint`
 
 func scanAdminGame(row pgx.Row) (catalog.Game, error) {
@@ -102,7 +103,7 @@ func (r *GameRepository) DeleteWithProducts(ctx context.Context, id int64) (int6
 
 		var hasCards, hasExpansions bool
 		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS (SELECT 1 FROM cards WHERE game_id = $1),
+			SELECT EXISTS (SELECT 1 FROM cards c JOIN expansions e ON e.id = c.expansion_id WHERE e.game_id = $1),
 			       EXISTS (SELECT 1 FROM expansions WHERE game_id = $1)`, id).Scan(&hasCards, &hasExpansions); err != nil {
 			return fmt.Errorf("revisar cartas del juego: %w", err)
 		}
@@ -119,18 +120,19 @@ func (r *GameRepository) DeleteWithProducts(ctx context.Context, id int64) (int6
 			         SELECT array_agg(pr.id)
 			           FROM product_cart_items pr
 			           JOIN products p ON p.id = pr.product_id
-			          WHERE LOWER(TRIM(p.game)) = ANY($1)
+			           JOIN games gm ON gm.id = p.game_id
+			          WHERE LOWER(gm.code) = ANY($1)
 			       ), '{}'::bigint[])`, games); err != nil {
 			return fmt.Errorf("cerrar pagos de los productos del juego: %w", err)
 		}
 
 		if _, err := tx.Exec(ctx, `
 			DELETE FROM product_cart_items
-			 WHERE product_id IN (SELECT id FROM products WHERE LOWER(TRIM(game)) = ANY($1))`, games); err != nil {
+			 WHERE product_id IN (SELECT p.id FROM products p JOIN games gm ON gm.id = p.game_id WHERE LOWER(gm.code) = ANY($1))`, games); err != nil {
 			return fmt.Errorf("borrar reservas de los productos del juego: %w", err)
 		}
 
-		tag, err := tx.Exec(ctx, `DELETE FROM products WHERE LOWER(TRIM(game)) = ANY($1)`, games)
+		tag, err := tx.Exec(ctx, `DELETE FROM products WHERE game_id IN (SELECT id FROM games WHERE LOWER(TRIM(code)) = ANY($1))`, games)
 		if err != nil {
 			return fmt.Errorf("borrar productos del juego: %w", err)
 		}

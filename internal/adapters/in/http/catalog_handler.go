@@ -29,7 +29,9 @@ func NewCatalogHandler(listCards *appCatalog.ListCardsUseCase) *CatalogHandler {
 // @Param        language      query  string  false  "Idioma de la carta"
 // @Param        name          query  string  false  "Nombre parcial de la carta"
 // @Param        rarity        query  string  false  "Rareza exacta (ej: Rare Holo)"
+// @Param        min_price     query  int     false  "Precio mínimo en COP (por la variante más barata)"
 // @Param        max_price     query  int     false  "Precio máximo en COP (por la variante más barata)"
+// @Param        finish        query  string  false  "Acabado: foil | nonfoil"
 // @Param        sort          query  string  false  "Orden: relevance | price-asc | price-desc | name | newest"
 // @Param        page          query  int     false  "Página (default 1)"
 // @Param        page_size     query  int     false  "Resultados por página (default 20, max 100)"
@@ -41,6 +43,7 @@ func (h *CatalogHandler) ListCards(w http.ResponseWriter, r *http.Request) {
 
 	expansionID, _ := strconv.ParseInt(q.Get("expansion_id"), 10, 64)
 	ownerID, _ := strconv.ParseInt(q.Get("owner_id"), 10, 64)
+	minPrice, _ := strconv.ParseInt(q.Get("min_price"), 10, 64)
 	maxPrice, _ := strconv.ParseInt(q.Get("max_price"), 10, 64)
 	page, _ := strconv.Atoi(q.Get("page"))
 	pageSize, _ := strconv.Atoi(q.Get("page_size"))
@@ -52,7 +55,9 @@ func (h *CatalogHandler) ListCards(w http.ResponseWriter, r *http.Request) {
 		Language:    q.Get("language"),
 		Name:        q.Get("name"),
 		Rarity:      q.Get("rarity"),
+		MinPrice:    minPrice,
 		MaxPrice:    maxPrice,
+		Finish:      strings.ToLower(strings.TrimSpace(q.Get("finish"))),
 		Sort:        q.Get("sort"),
 		Page:        page,
 		PageSize:    pageSize,

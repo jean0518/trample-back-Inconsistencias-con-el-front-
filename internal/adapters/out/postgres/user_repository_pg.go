@@ -20,14 +20,11 @@ func NewUserRepository(db *pgxpool.Pool) *UserRepository {
 }
 
 func (r *UserRepository) Create(ctx context.Context, user auth.User) (auth.User, error) {
-	if user.Permissions == nil {
-		user.Permissions = []string{}
-	}
 	err := r.db.QueryRow(ctx,
-		`INSERT INTO users (first_name, last_name, email, password_hash, role, permissions)
-		 VALUES ($1, $2, $3, $4, $5, $6)
+		`INSERT INTO users (first_name, last_name, email, password_hash, role)
+		 VALUES ($1, $2, $3, $4, $5)
 		 RETURNING id`,
-		user.FirstName, user.LastName, user.Email, user.Password, user.Role, user.Permissions,
+		user.FirstName, user.LastName, user.Email, user.Password, user.Role,
 	).Scan(&user.ID)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -41,22 +38,16 @@ func (r *UserRepository) Create(ctx context.Context, user auth.User) (auth.User,
 
 const userSelect = `
 	SELECT u.id, u.first_name, u.last_name, u.email, u.password_hash,
-	       (CASE WHEN au.id IS NOT NULL THEN au.role ELSE u.role END),
-	       (CASE WHEN au.id IS NOT NULL THEN
-	           COALESCE((SELECT ARRAY_AGG(aup.panel_code ORDER BY aup.panel_code)
-	                     FROM admin_user_panels aup WHERE aup.admin_user_id = au.id), '{}')
-	         ELSE COALESCE(u.permissions, '{}') END),
-	       CASE WHEN au.id IS NOT NULL THEN au.status ELSE '' END,
+	       u.role,
+	       COALESCE((SELECT ARRAY_AGG(up.panel_code ORDER BY up.panel_code)
+	                 FROM user_panels up WHERE up.user_id = u.id), '{}'),
+	       u.status,
 	       u.email_verified,
 	       COALESCE(u.email_verify_token, ''),
 	       COALESCE(u.email_verify_expires_at, '0001-01-01'::timestamptz),
 	       COALESCE(u.password_reset_expires_at, '0001-01-01'::timestamptz),
-	       (
-	         CASE WHEN au.id IS NOT NULL THEN au.role ELSE u.role END
-	       ) = 'admin'
-	       AND (au.id IS NULL OR au.created_by IS NULL)
+	       u.role = 'admin' AND u.created_by IS NULL
 	FROM users u
-	LEFT JOIN admin_users au ON au.user_id = u.id
 `
 
 func (r *UserRepository) findOne(ctx context.Context, where string, arg any) (auth.User, error) {
@@ -127,14 +118,13 @@ func (r *UserRepository) ConsumePasswordResetToken(ctx context.Context, tokenHas
 }
 
 // ListAdminEmails devuelve los correos de los usuarios con rol admin. El rol del
-// staff vive en admin_users; el de users solo cuenta si no tiene registro ahí
+// El staff vive en users con un rol distinto de customer.
 // (mismo criterio que userSelect).
 func (r *UserRepository) ListAdminEmails(ctx context.Context) ([]string, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT u.email
 		FROM users u
-		LEFT JOIN admin_users au ON au.user_id = u.id
-		WHERE (CASE WHEN au.id IS NOT NULL THEN au.role ELSE u.role END) = $1
+		WHERE u.role = $1
 		  AND u.email <> ''
 		ORDER BY u.email
 	`, auth.RoleAdmin)

@@ -13,7 +13,6 @@ import (
 	appProduct "trample-back/internal/application/product"
 	"trample-back/internal/domain/catalog"
 	"trample-back/internal/domain/product"
-	"trample-back/internal/ports/out"
 )
 
 // ProductHandler expone los productos propios de la tienda: lectura pública y
@@ -21,13 +20,11 @@ import (
 type ProductHandler struct {
 	manage *appProduct.ManageUseCase
 	query  *appProduct.QueryUseCase
-	images out.ProductRepository
 }
 
-// NewProductHandler construye el handler. images solo se usa para servir los
-// bytes de las fotos guardadas en la base.
-func NewProductHandler(manage *appProduct.ManageUseCase, query *appProduct.QueryUseCase, images out.ProductRepository) *ProductHandler {
-	return &ProductHandler{manage: manage, query: query, images: images}
+// NewProductHandler construye el handler.
+func NewProductHandler(manage *appProduct.ManageUseCase, query *appProduct.QueryUseCase) *ProductHandler {
+	return &ProductHandler{manage: manage, query: query}
 }
 
 type productImageResponse struct {
@@ -56,14 +53,22 @@ type productResponse struct {
 	PriceCOP    int64  `json:"price_cop"`
 	// Stock y Reserved son solo para el panel admin: el público ve available y
 	// sold_out, no cuántas unidades hay ni cuántas tienen otros en su carrito.
-	Stock     *int                   `json:"stock,omitempty"`
-	Reserved  *int                   `json:"reserved,omitempty"`
-	Available int                    `json:"available"`
-	SoldOut   bool                   `json:"sold_out"`
-	Status    string                 `json:"status"`
-	Language  string                 `json:"language,omitempty"`
-	Game      string                 `json:"game,omitempty"`
-	Images    []productImageResponse `json:"images"`
+	Stock     *int   `json:"stock,omitempty"`
+	Reserved  *int   `json:"reserved,omitempty"`
+	Available int    `json:"available"`
+	SoldOut   bool   `json:"sold_out"`
+	Status    string `json:"status"`
+	Language  string `json:"language,omitempty"`
+	Game      string `json:"game,omitempty"`
+	// Tipo de producto y datos de preventa. En venta general las fechas y el
+	// límite van vacíos.
+	SaleType             string                 `json:"sale_type"`
+	PresaleStartAt       *time.Time             `json:"presale_start_at,omitempty"`
+	UserLimit            *int                   `json:"user_limit,omitempty"`
+	AllowsPartialPayment bool                   `json:"allows_partial_payment"`
+	AllowsStoreCredit    bool                   `json:"allows_store_credit"`
+	PresaleConvertedAt   *time.Time             `json:"presale_converted_at,omitempty"`
+	Images               []productImageResponse `json:"images"`
 	// Categories va ordenado por grupo y valor. El público no ve las de un
 	// grupo o valor desactivado.
 	Categories []productCategoryResponse `json:"categories"`
@@ -89,7 +94,10 @@ func toProductResponse(p product.Product, admin bool) productResponse {
 	resp := productResponse{
 		ID: p.ID, Title: p.Title, Description: p.Description, PriceCOP: p.PriceCOP,
 		Available: p.Available(), SoldOut: p.SoldOut(),
-		Status: p.Status, Language: p.Language, Game: p.Game, Images: imgs, Categories: cats,
+		Status: p.Status, Language: p.Language, Game: p.Game,
+		SaleType: p.SaleType, PresaleStartAt: p.PresaleStartAt, UserLimit: p.UserLimit,
+		AllowsPartialPayment: p.AllowsPartialPayment, AllowsStoreCredit: p.AllowsStoreCredit, PresaleConvertedAt: p.PresaleConvertedAt,
+		Images: imgs, Categories: cats,
 		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
 	}
 	if admin {
@@ -112,7 +120,7 @@ func writeProductError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, product.ErrNotFound), errors.Is(err, product.ErrImageNotFound):
 		Error(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, product.ErrHasSales):
+	case errors.Is(err, product.ErrHasSales), errors.Is(err, product.ErrUserLimitExceeded):
 		Error(w, http.StatusConflict, err.Error())
 	case errors.Is(err, product.ErrTooManyImages):
 		Error(w, http.StatusUnprocessableEntity, err.Error())
@@ -149,6 +157,8 @@ func listFilterFromQuery(r *http.Request) product.ListFilter {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
+	minPrice, _ := strconv.ParseInt(q.Get("min_price"), 10, 64)
+	maxPrice, _ := strconv.ParseInt(q.Get("max_price"), 10, 64)
 	var soldOut *bool
 	if raw := q.Get("sold_out"); raw == "true" || raw == "false" {
 		v := raw == "true"
@@ -167,6 +177,9 @@ func listFilterFromQuery(r *http.Request) product.ListFilter {
 		Game:       strings.ToLower(strings.TrimSpace(q.Get("game"))),
 		Status:     q.Get("status"),
 		Language:   q.Get("language"),
+		SaleType:   q.Get("sale_type"),
+		MinPrice:   minPrice,
+		MaxPrice:   maxPrice,
 		SoldOut:    soldOut,
 		Sort:       sort,
 		Limit:      limit,
@@ -229,14 +242,19 @@ func (h *ProductHandler) Get(w http.ResponseWriter, r *http.Request) { h.get(w, 
 func (h *ProductHandler) GetAdmin(w http.ResponseWriter, r *http.Request) { h.get(w, r, true) }
 
 type productBody struct {
-	Title       string   `json:"title"`
-	Description string   `json:"description"`
-	PriceCOP    int64    `json:"price_cop"`
-	Stock       int      `json:"stock"`
-	Status      string   `json:"status"`
-	Language    string   `json:"language"`
-	Game        string   `json:"game"`
-	ImageURLs   []string `json:"image_urls"`
+	Title                string     `json:"title"`
+	Description          string     `json:"description"`
+	PriceCOP             int64      `json:"price_cop"`
+	Stock                int        `json:"stock"`
+	Status               string     `json:"status"`
+	Language             string     `json:"language"`
+	Game                 string     `json:"game"`
+	SaleType             string     `json:"sale_type"`
+	PresaleStartAt       *time.Time `json:"presale_start_at"`
+	UserLimit            *int       `json:"user_limit"`
+	AllowsPartialPayment bool       `json:"allows_partial_payment"`
+	AllowsStoreCredit    bool       `json:"allows_store_credit"`
+	ImageURLs            []string   `json:"image_urls"`
 	// CategoryIDs reemplaza las categorías del producto. Omitido (null) = no
 	// se tocan; [] = quitarlas todas.
 	CategoryIDs *[]int64 `json:"category_ids"`
@@ -264,8 +282,11 @@ func (h *ProductHandler) Create(w http.ResponseWriter, r *http.Request) {
 
 	p, err := h.manage.Create(r.Context(), user.ID, appProduct.CreateInput{
 		Title: body.Title, Description: body.Description, PriceCOP: body.PriceCOP,
-		Stock: body.Stock, Status: body.Status, Language: body.Language, Game: body.Game, CategoryIDs: body.CategoryIDs,
-		ImageURLs: body.ImageURLs, Uploads: uploads,
+		Stock: body.Stock, Status: body.Status, Language: body.Language, Game: body.Game,
+		SaleType: body.SaleType, PresaleStartAt: body.PresaleStartAt, UserLimit: body.UserLimit,
+		AllowsPartialPayment: body.AllowsPartialPayment,
+		AllowsStoreCredit:    body.AllowsStoreCredit,
+		CategoryIDs:          body.CategoryIDs, ImageURLs: body.ImageURLs, Uploads: uploads,
 	})
 	if errors.Is(err, product.ErrImageAttachment) {
 		JSON(w, http.StatusUnprocessableEntity, map[string]any{
@@ -298,7 +319,10 @@ func (h *ProductHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := h.manage.Update(r.Context(), id, product.Input{
 		Title: body.Title, Description: body.Description, PriceCOP: body.PriceCOP, Stock: body.Stock, Language: body.Language, Game: body.Game,
-		CategoryIDs: body.CategoryIDs,
+		SaleType: body.SaleType, PresaleStartAt: body.PresaleStartAt, UserLimit: body.UserLimit,
+		AllowsPartialPayment: body.AllowsPartialPayment,
+		AllowsStoreCredit:    body.AllowsStoreCredit,
+		CategoryIDs:          body.CategoryIDs,
 	})
 	if err != nil {
 		writeProductError(w, err)
@@ -364,6 +388,27 @@ func (h *ProductHandler) BulkUpdate(w http.ResponseWriter, r *http.Request) {
 		skipped = []int64{}
 	}
 	JSON(w, http.StatusOK, map[string]any{"updated": res.Updated, "skipped": skipped})
+}
+
+type convertPresalesBody struct {
+	IDs []int64 `json:"ids"`
+}
+
+// ConvertPresales pasa a venta general las preventas marcadas.
+//
+//	@Router /admin/products/presales/convert [post]
+func (h *ProductHandler) ConvertPresales(w http.ResponseWriter, r *http.Request) {
+	var body convertPresalesBody
+	if err := Decode(r, &body); err != nil {
+		Error(w, http.StatusBadRequest, "el cuerpo de la petición no es JSON válido")
+		return
+	}
+	updated, err := h.manage.ConvertPresales(r.Context(), body.IDs)
+	if err != nil {
+		writeProductError(w, err)
+		return
+	}
+	JSON(w, http.StatusOK, map[string]int{"updated": updated})
 }
 
 // Delete borra un producto sin ventas.
@@ -442,35 +487,6 @@ func (h *ProductHandler) RemoveImage(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// ServeImage devuelve los bytes de una foto guardada en la base. Es público:
-// el catálogo lo es, y la foto no debe dejar de cargar porque el producto esté
-// agotado.
-//
-//	@Router /product-images/{id} [get]
-func (h *ProductHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseProductID(r, "id")
-	if !ok {
-		Error(w, http.StatusBadRequest, "id de imagen inválido")
-		return
-	}
-	contentType, content, err := h.images.GetImage(r.Context(), id)
-	if errors.Is(err, product.ErrImageNotFound) {
-		Error(w, http.StatusNotFound, "imagen no encontrada")
-		return
-	}
-	if err != nil {
-		internalError(w, err)
-		return
-	}
-	// Cache largo: el id cambia con cada foto nueva, no hay versión vieja que servir.
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Length", strconv.Itoa(len(content)))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(content)
-}
-
 func isMultipart(r *http.Request) bool {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	return err == nil && mediaType == "multipart/form-data"
@@ -514,6 +530,35 @@ func decodeProductForm(w http.ResponseWriter, r *http.Request) (productBody, []c
 		Status:      strings.TrimSpace(r.FormValue("status")),
 		Language:    strings.TrimSpace(r.FormValue("language")),
 		Game:        strings.TrimSpace(r.FormValue("game")),
+		SaleType:    strings.TrimSpace(r.FormValue("sale_type")),
+	}
+	if raw := strings.TrimSpace(r.FormValue("allows_partial_payment")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return body, nil, errors.New("allows_partial_payment no es un booleano válido")
+		}
+		body.AllowsPartialPayment = v
+	}
+	if raw := strings.TrimSpace(r.FormValue("allows_store_credit")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return body, nil, errors.New("allows_store_credit no es un booleano válido")
+		}
+		body.AllowsStoreCredit = v
+	}
+	if raw := strings.TrimSpace(r.FormValue("presale_start_at")); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return body, nil, errors.New("presale_start_at no es una fecha válida")
+		}
+		body.PresaleStartAt = &t
+	}
+	if raw := strings.TrimSpace(r.FormValue("user_limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return body, nil, errors.New("user_limit debe ser un entero mayor a 0")
+		}
+		body.UserLimit = &n
 	}
 	if raw := strings.TrimSpace(r.FormValue("price_cop")); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)

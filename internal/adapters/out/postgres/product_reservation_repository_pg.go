@@ -36,15 +36,17 @@ func (r *ProductReservationRepositoryPG) Reserve(ctx context.Context, in product
 	var res product.Reservation
 	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		var (
-			stock    int
-			status   string
-			title    string
-			priceCOP int64
+			stock     int
+			status    string
+			title     string
+			priceCOP  int64
+			saleType  string
+			userLimit *int
 		)
 		err := tx.QueryRow(ctx, `
-			SELECT stock, status, title, price_cop
+			SELECT stock, status, title, price_cop, sale_type, user_limit, allows_partial_payment
 			  FROM products WHERE id = $1
-			   FOR UPDATE`, in.ProductID).Scan(&stock, &status, &title, &priceCOP)
+			   FOR UPDATE`, in.ProductID).Scan(&stock, &status, &title, &priceCOP, &saleType, &userLimit, &res.AllowsPartialPayment)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return product.ErrNotFound
 		}
@@ -66,6 +68,13 @@ func (r *ProductReservationRepositoryPG) Reserve(ctx context.Context, in product
 		}
 		if current+in.Quantity > stock {
 			return product.ErrInsufficientStock
+		}
+		purchased, err := purchasedQuantityTx(ctx, tx, in.UserID, in.ProductID)
+		if err != nil {
+			return err
+		}
+		if saleType == product.SaleTypePresale && userLimit != nil && purchased+current+in.Quantity > *userLimit {
+			return product.ErrUserLimitExceeded
 		}
 
 		// Upsert por (usuario, producto): una sola línea por producto, sin
@@ -90,7 +99,13 @@ func (r *ProductReservationRepositoryPG) Reserve(ctx context.Context, in product
 
 		res.UserID = in.UserID
 		res.ProductID = in.ProductID
+		res.SaleType = saleType
+		res.UserLimit = userLimit
+		res.Purchased = purchased
 		res.MaxQuantity = stock
+		if saleType == product.SaleTypePresale && userLimit != nil {
+			res.MaxQuantity = max(0, min(stock, *userLimit-purchased))
+		}
 		res.Title = title
 		res.PriceCOP = priceCOP
 		return tx.QueryRow(ctx, `
@@ -124,7 +139,13 @@ func (r *ProductReservationRepositoryPG) listActive(ctx context.Context, userID 
 		       GREATEST(p.stock, 0)::int,
 		       COALESCE((SELECT pi.url FROM product_images pi
 		                  WHERE pi.product_id = p.id AND pi.url <> ''
-		                  ORDER BY pi.position LIMIT 1), '')
+		                  ORDER BY pi.position LIMIT 1), ''),
+		       p.sale_type, p.user_limit, p.allows_partial_payment,
+		       COALESCE((SELECT SUM(spi.quantity)::int
+		                   FROM sale_product_items spi
+		                   JOIN sales s ON s.id = spi.sale_id
+		                  WHERE spi.product_id = p.id AND s.user_id = $1
+		                    AND s.status <> 'cancelled'), 0)::int
 		  FROM product_cart_items pr
 		  JOIN products p ON p.id = pr.product_id
 		 WHERE pr.user_id = $1
@@ -139,9 +160,15 @@ func (r *ProductReservationRepositoryPG) listActive(ctx context.Context, userID 
 	out := []product.Reservation{}
 	for rows.Next() {
 		res := product.Reservation{UserID: userID}
+		var stock int
 		if err := rows.Scan(&res.ID, &res.ProductID, &res.Quantity, &res.ExpiresAt,
-			&res.Title, &res.PriceCOP, &res.MaxQuantity, &res.ImageURL); err != nil {
+			&res.Title, &res.PriceCOP, &stock, &res.ImageURL,
+			&res.SaleType, &res.UserLimit, &res.AllowsPartialPayment, &res.Purchased); err != nil {
 			return nil, fmt.Errorf("escanear reserva de producto: %w", err)
+		}
+		res.MaxQuantity = stock
+		if res.SaleType == product.SaleTypePresale && res.UserLimit != nil {
+			res.MaxQuantity = max(0, min(stock, *res.UserLimit-res.Purchased))
 		}
 		out = append(out, res)
 	}
@@ -221,13 +248,15 @@ func (r *ProductReservationRepositoryPG) UpdateQuantity(ctx context.Context, use
 		}
 
 		var (
-			stock  int
-			status string
+			stock     int
+			status    string
+			saleType  string
+			userLimit *int
 		)
 		if err := tx.QueryRow(ctx, `
-			SELECT stock, status, title, price_cop
+			SELECT stock, status, title, price_cop, sale_type, user_limit, allows_partial_payment
 			  FROM products WHERE id = $1
-			   FOR UPDATE`, productID).Scan(&stock, &status, &res.Title, &res.PriceCOP); err != nil {
+			   FOR UPDATE`, productID).Scan(&stock, &status, &res.Title, &res.PriceCOP, &saleType, &userLimit, &res.AllowsPartialPayment); err != nil {
 			return fmt.Errorf("bloquear producto de la reserva: %w", err)
 		}
 		// Un producto oculto no aparece en el carrito: para el cliente no existe.
@@ -261,11 +290,24 @@ func (r *ProductReservationRepositoryPG) UpdateQuantity(ctx context.Context, use
 			return product.ErrCheckoutInProgress
 		}
 
+		purchased, err := purchasedQuantityTx(ctx, tx, userID, productID)
+		if err != nil {
+			return err
+		}
 		res.MaxQuantity = stock
+		if saleType == product.SaleTypePresale && userLimit != nil {
+			res.MaxQuantity = max(0, min(stock, *userLimit-purchased))
+			if purchased+quantity > *userLimit {
+				return product.ErrUserLimitExceeded
+			}
+		}
 		// Bajar siempre se permite, aunque el stock haya quedado por debajo.
-		if quantity > res.Quantity && quantity > res.MaxQuantity {
+		if quantity > res.Quantity && quantity > stock {
 			return product.ErrInsufficientStock
 		}
+		res.SaleType = saleType
+		res.UserLimit = userLimit
+		res.Purchased = purchased
 
 		res.ID = id
 		res.UserID = userID
@@ -311,4 +353,20 @@ func closeProductCheckoutsHoldingTx(ctx context.Context, tx pgx.Tx, reservationI
 		return fmt.Errorf("cerrar checkouts de la reserva de producto %d: %w", reservationID, err)
 	}
 	return nil
+}
+
+// purchasedQuantityTx cuenta las unidades que el usuario ya compró de un
+// producto en ventas no canceladas. Se usa para el límite por usuario de las
+// preventas.
+func purchasedQuantityTx(ctx context.Context, tx pgx.Tx, userID string, productID int64) (int, error) {
+	var purchased int
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(spi.quantity), 0)::int
+		  FROM sale_product_items spi
+		  JOIN sales s ON s.id = spi.sale_id
+		 WHERE spi.product_id = $1 AND s.user_id = $2 AND s.status <> 'cancelled'
+	`, productID, userID).Scan(&purchased); err != nil {
+		return 0, fmt.Errorf("calcular unidades compradas: %w", err)
+	}
+	return purchased, nil
 }

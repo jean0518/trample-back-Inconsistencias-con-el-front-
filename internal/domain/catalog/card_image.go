@@ -33,7 +33,7 @@ var allowedImageTypes = map[string]string{
 }
 
 // ImageUpload es el frontal de una carta subido como archivo, ya validado. Se
-// guarda en la base y se sirve desde /card-images/{id}.
+// guarda en el almacenamiento externo (R2) y el catálogo usa su URL pública.
 //
 // La alternativa es ImageSource.URL, para cuando el staff ya tiene la imagen
 // hospeada en otro lado; las dos formas alimentan el mismo campo del catálogo.

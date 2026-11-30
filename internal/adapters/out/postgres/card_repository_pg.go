@@ -61,15 +61,15 @@ func (r *CardRepository) SyncCard(ctx context.Context, gameCode string, card cat
 	// 3. UPSERT carta
 	var cardID int64
 	err = tx.QueryRow(ctx, `
-		INSERT INTO cards (game_id, expansion_id, external_id, name, number, rarity)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (game_id, external_id) DO UPDATE SET
+		INSERT INTO cards (expansion_id, external_id, name, number, rarity)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (expansion_id, external_id) DO UPDATE SET
 			name         = EXCLUDED.name,
 			number       = EXCLUDED.number,
 			rarity       = EXCLUDED.rarity,
 			updated_at   = now()
 		RETURNING id
-	`, gameID, expansionID, card.ExternalID, card.Name, card.Number, card.Rarity,
+	`, expansionID, card.ExternalID, card.Name, card.Number, card.Rarity,
 	).Scan(&cardID)
 	if err != nil {
 		return fmt.Errorf("upsert carta: %w", err)
@@ -168,7 +168,8 @@ func (r *CardRepository) RefreshCardPrices(ctx context.Context, gameCode string,
 	err = tx.QueryRow(ctx, `
 		SELECT c.id
 		FROM cards c
-		JOIN games g ON g.id = c.game_id
+		JOIN expansions e ON e.id = c.expansion_id
+		JOIN games g ON g.id = e.game_id
 		WHERE g.code = $1 AND c.external_id = $2
 	`, gameCode, card.ExternalID).Scan(&cardID)
 	if err != nil {
@@ -281,8 +282,8 @@ func (r *CardRepository) ListedExternalIDs(ctx context.Context, gameCode, expans
 	rows, err := r.db.Query(ctx, `
 		SELECT DISTINCT c.external_id
 		FROM cards c
-		JOIN games g ON g.id = c.game_id
 		JOIN expansions e ON e.id = c.expansion_id
+		JOIN games g ON g.id = e.game_id
 		JOIN card_variants cv ON cv.card_id = c.id
 		JOIN inventory_listings il ON il.variant_id = cv.id
 		WHERE g.code = $1
@@ -496,8 +497,8 @@ func (r *CardRepository) ListCards(ctx context.Context, p out.ListCardsParams) (
 			), '[]')::text AS languages,
 			COUNT(*) OVER() AS total
 		FROM cards c
-		JOIN games      g ON g.id = c.game_id
 		JOIN expansions e ON e.id = c.expansion_id
+		JOIN games      g ON g.id = e.game_id
 		LEFT JOIN LATERAL (
 			SELECT il.language, COALESCE(o.name, 'trampleStore') AS owner_name
 			FROM inventory_listings il
@@ -523,6 +524,14 @@ func (r *CardRepository) ListCards(ctx context.Context, p out.ListCardsParams) (
 		  ))
 		  AND ($9::bigint = 0 OR %s <= $9)
 		  AND ($10::bigint = 0 OR c.id = $10)
+		  AND ($11::bigint = 0 OR %s >= $11)
+		  AND ($12::text = '' OR EXISTS (
+			SELECT 1 FROM inventory_listings il4
+			JOIN card_variants lcv4 ON lcv4.id = il4.variant_id
+			WHERE lcv4.card_id = c.id AND il4.status = 'active' AND il4.quantity > 0
+			  AND (($12 = 'foil' AND lcv4.variant_name ILIKE '%%foil%%')
+			       OR ($12 = 'nonfoil' AND lcv4.variant_name NOT ILIKE '%%foil%%'))
+		  ))
 		  AND NOT (g.code = 'pokemon' AND e.series = 'Pokémon Pocket')
 		  -- El catálogo público refleja el inventario: solo cartas con
 		  -- al menos un listing activo y con stock.
@@ -534,8 +543,8 @@ func (r *CardRepository) ListCards(ctx context.Context, p out.ListCardsParams) (
 		  )
 		ORDER BY %s
 		LIMIT $4 OFFSET $5
-	`, displayPrice, displayPrice, orderBy)
-	rows, err := r.db.Query(ctx, query, p.GameCode, p.ExpansionID, p.Name, p.PageSize, offset, p.Rarity, p.OwnerID, p.Language, p.MaxPrice, p.CardID)
+	`, displayPrice, displayPrice, displayPrice, orderBy)
+	rows, err := r.db.Query(ctx, query, p.GameCode, p.ExpansionID, p.Name, p.PageSize, offset, p.Rarity, p.OwnerID, p.Language, p.MaxPrice, p.CardID, p.MinPrice, p.Finish)
 	if err != nil {
 		return nil, 0, fmt.Errorf("listar cartas: %w", err)
 	}
@@ -586,7 +595,8 @@ func (r *CardRepository) GetVariantID(ctx context.Context, gameCode, externalID,
 		SELECT cv.id
 		FROM card_variants cv
 		JOIN cards c ON c.id = cv.card_id
-		JOIN games g ON g.id = c.game_id
+		JOIN expansions e ON e.id = c.expansion_id
+		JOIN games g ON g.id = e.game_id
 		WHERE g.code = $1 AND c.external_id = $2 AND cv.variant_name = $3
 	`, gameCode, externalID, variantName).Scan(&variantID)
 	if err != nil {
@@ -612,8 +622,8 @@ func (r *CardRepository) ListStaleCards(ctx context.Context, olderThan time.Dura
 	rows, err := r.db.Query(ctx, `
 		SELECT c.id, g.code, c.external_id, e.external_id
 		FROM cards c
-		JOIN games g ON g.id = c.game_id
 		JOIN expansions e ON e.id = c.expansion_id
+		JOIN games g ON g.id = e.game_id
 		JOIN card_variants cv ON cv.card_id = c.id
 		WHERE EXISTS (
 			SELECT 1 FROM inventory_listings il

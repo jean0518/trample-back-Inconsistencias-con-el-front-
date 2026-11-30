@@ -21,8 +21,17 @@ type Config struct {
 	SupabaseURL            string
 	SupabaseServiceRoleKey string
 	SupabaseStorageBucket  string
-	TelegramBotToken       string
-	TelegramChatID         string
+	// S3 compatible (Cloudflare R2, Backblaze B2, MinIO...). Si está completo
+	// tiene prioridad sobre Supabase para las imágenes.
+	S3Endpoint        string
+	S3Region          string
+	S3Bucket          string
+	S3AccessKeyID     string
+	S3SecretAccessKey string
+	S3PublicBaseURL   string
+	S3ForcePathStyle  bool
+	TelegramBotToken  string
+	TelegramChatID    string
 
 	// Bold — pagos en línea. Opcionales: sin llave de identidad el checkout en
 	// línea queda desactivado y la tienda sigue funcionando con efectivo y
@@ -83,6 +92,7 @@ func Load() (*Config, error) {
 
 	frontendURL := envOr("FRONTEND_URL", "http://localhost:5173")
 	contactMail := envOr("STORE_CONTACT_EMAIL", "hola@trample.co")
+	s3ForcePathStyle, _ := strconv.ParseBool(envOr("S3_FORCE_PATH_STYLE", "true"))
 
 	return &Config{
 		Port:                 envOr("PORT", "8080"),
@@ -98,6 +108,13 @@ func Load() (*Config, error) {
 		SupabaseURL:            envOr("SUPABASE_URL", ""),
 		SupabaseServiceRoleKey: envOr("SUPABASE_SERVICE_ROLE_KEY", ""),
 		SupabaseStorageBucket:  envOr("SUPABASE_STORAGE_BUCKET", ""),
+		S3Endpoint:             envOr("S3_ENDPOINT", ""),
+		S3Region:               envOr("S3_REGION", "auto"),
+		S3Bucket:               envOr("S3_BUCKET", ""),
+		S3AccessKeyID:          envOr("S3_ACCESS_KEY_ID", ""),
+		S3SecretAccessKey:      envOr("S3_SECRET_ACCESS_KEY", ""),
+		S3PublicBaseURL:        envOr("S3_PUBLIC_BASE_URL", ""),
+		S3ForcePathStyle:       s3ForcePathStyle,
 		// Opcionales: sin ellas el webhook actualiza precios igual, solo que
 		// no avisa por Telegram.
 		TelegramBotToken: envOr("TELEGRAM_BOT_TOKEN", ""),

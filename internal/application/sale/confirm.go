@@ -89,6 +89,9 @@ func (uc *ConfirmSaleUseCase) Execute(ctx context.Context, input sale.ConfirmInp
 	if len(ids) == 0 && len(input.ProductReservationIDs) == 0 {
 		return ConfirmResult{}, sale.ErrEmptyCart
 	}
+	if input.PresaleDepositCOP != nil {
+		return ConfirmResult{}, sale.ErrPartialPaymentInvalid
+	}
 	// GET /cart devuelve un ítem agrupado por oferta; el checkout necesita las
 	// líneas reales para descontar cada listing.
 	if len(ids) > 0 {
@@ -265,6 +268,10 @@ type pricedCart struct {
 	// productItems son las líneas de productos propios de la tienda. Solo tienen
 	// precio en COP, por eso no suman al totalUSD.
 	productItems []sale.ProductItem
+	// Para F-06: las líneas de preventa con pago parcial y el resto de productos.
+	presaleItems        []sale.ProductItem
+	generalProductItems []sale.ProductItem
+	presaleTotalCOP     int64
 }
 
 // priceCart convierte las reservas activas del carrito en los totales del
@@ -342,17 +349,27 @@ func priceCart(
 			return pricedCart{}, sale.ErrReservationExpired
 		}
 		for _, it := range active {
+			if it.SaleType == product.SaleTypePresale && it.UserLimit != nil && it.Purchased+it.Quantity > *it.UserLimit {
+				return pricedCart{}, sale.ErrUserLimitExceeded
+			}
 			if it.Quantity > it.MaxQuantity {
 				return pricedCart{}, sale.ErrInsufficientStock
 			}
 			cart.totalCOP += it.PriceCOP * int64(it.Quantity)
 			productID := it.ProductID
-			cart.productItems = append(cart.productItems, sale.ProductItem{
+			item := sale.ProductItem{
 				ProductID: &productID,
 				Title:     it.Title,
 				Quantity:  it.Quantity,
 				PriceCOP:  it.PriceCOP,
-			})
+			}
+			cart.productItems = append(cart.productItems, item)
+			if it.SaleType == product.SaleTypePresale && it.AllowsPartialPayment {
+				cart.presaleItems = append(cart.presaleItems, item)
+				cart.presaleTotalCOP += it.PriceCOP * int64(it.Quantity)
+			} else {
+				cart.generalProductItems = append(cart.generalProductItems, item)
+			}
 		}
 	}
 

@@ -27,7 +27,6 @@ type Handlers struct {
 	Webhook           *WebhookHandler
 	Payments          *BoldWebhookHandler
 	Inventory         *InventoryHandler
-	CardImages        *CardImageHandler
 	Products          *ProductHandler
 	Categories        *CategoryHandler
 	ProductCart       *ProductCartHandler
@@ -98,13 +97,11 @@ func NewRouter(h Handlers) http.Handler {
 	// Frontales de las cartas que el staff subió como archivo. Es público por la
 	// misma razón que /expansions: el catálogo es público y una imagen no debe
 	// dejar de cargar porque la carta esté pausada.
-	r.Get("/card-images/{id}", h.CardImages.Get)
 
 	// Productos propios de la tienda (módulo separado de las cartas). Públicos:
 	// solo devuelven los publicados; los ocultos no existen para el cliente.
 	r.Get("/products", h.Products.List)
 	r.Get("/products/{id}", h.Products.Get)
-	r.Get("/product-images/{id}", h.Products.ServeImage)
 
 	r.Route("/auth", func(r chi.Router) {
 		r.Use(httprate.LimitByIP(10, time.Minute))
@@ -197,6 +194,9 @@ func NewRouter(h Handlers) http.Handler {
 		r.Post("/{id}/cancel-request", h.Sales.RequestPickupCancel)
 	})
 
+	// Reservas de preventa con pago parcial (cliente).
+	r.With(h.AuthMiddleware.RequireAuth).Get("/presale-reservations", h.Sales.ListPresaleReservations)
+
 	// Admin — sincronización e importación (todo el staff del panel)
 	r.Route("/admin", func(r chi.Router) {
 		r.Use(h.AuthMiddleware.RequireAuth)
@@ -204,6 +204,12 @@ func NewRouter(h Handlers) http.Handler {
 
 		r.With(h.AuthMiddleware.RequirePermission(auth.PermInventario)).
 			Post("/cards/import-listing", h.Pokemon.ImportToListing)
+
+		// Reservas de preventa con abonos (staff de inventario/tienda).
+		r.With(h.AuthMiddleware.RequirePermission(auth.PermInventario)).
+			Get("/presale-reservations", h.Sales.ListAdminPresaleReservations)
+		r.With(h.AuthMiddleware.RequirePermission(auth.PermInventario)).
+			Post("/presale-reservations/{id}/payments", h.Sales.RegisterPresalePayment)
 
 		// Alta de inventario sin pasar por Scrydex. Acepta JSON o
 		// multipart/form-data, según se mande la URL del frontal o un archivo.
@@ -308,6 +314,7 @@ func NewRouter(h Handlers) http.Handler {
 		r.Get("/", h.Products.ListAdmin)
 		r.Post("/", h.Products.Create)
 		r.Patch("/bulk", h.Products.BulkUpdate)
+		r.Post("/presales/convert", h.Products.ConvertPresales)
 		r.Get("/{id}", h.Products.GetAdmin)
 		r.Put("/{id}", h.Products.Update)
 		r.Patch("/{id}/status", h.Products.SetStatus)

@@ -1,5 +1,6 @@
 .env
 .env.dev
+.env.railway
 .env.*.local
 .Claude/
 .DS_Store

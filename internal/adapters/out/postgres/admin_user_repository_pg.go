@@ -31,23 +31,25 @@ func (r *AdminUserRepository) CreateStaff(ctx context.Context, user auth.User, c
 	}
 	defer tx.Rollback(ctx)
 
-	// El usuario base ya fue creado por UserRepository.Create; aquí solo se
-	// registra al staff y sus paneles de acceso.
-	var adminUserID int64
-	err = tx.QueryRow(ctx,
-		`INSERT INTO admin_users (user_id, role, created_by)
-		 VALUES ($1, $2, $3)
-		 RETURNING id`,
-		user.ID, user.Role, createdBy,
-	).Scan(&adminUserID)
+	// El usuario base ya fue creado por UserRepository.Create; aquí se marca
+	// como staff y se guardan sus paneles de acceso.
+	tag, err := tx.Exec(ctx,
+		`UPDATE users
+		    SET role = $2, status = $3, created_by = NULLIF($4, '')::uuid, updated_at = now()
+		  WHERE id = $1`,
+		user.ID, user.Role, auth.StatusActive, createdBy,
+	)
 	if err != nil {
 		return auth.User{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return auth.User{}, auth.ErrUserNotFound
 	}
 
 	for _, panel := range user.Permissions {
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO admin_user_panels (admin_user_id, panel_code) VALUES ($1, $2)`,
-			adminUserID, panel,
+			`INSERT INTO user_panels (user_id, panel_code) VALUES ($1, $2)`,
+			user.ID, panel,
 		); err != nil {
 			return auth.User{}, err
 		}
@@ -61,13 +63,12 @@ func (r *AdminUserRepository) CreateStaff(ctx context.Context, user auth.User, c
 
 func (r *AdminUserRepository) List(ctx context.Context) ([]auth.User, error) {
 	rows, err := r.db.Query(ctx,
-		`SELECT u.id, u.first_name, u.last_name, u.email, au.role, au.status,
-		        COALESCE(ARRAY_AGG(aup.panel_code ORDER BY aup.panel_code) FILTER (WHERE aup.panel_code IS NOT NULL), '{}')
-		 FROM admin_users au
-		 JOIN users u ON u.id = au.user_id
-		 LEFT JOIN admin_user_panels aup ON aup.admin_user_id = au.id
-		 WHERE au.role <> 'customer'
-		 GROUP BY u.id, u.first_name, u.last_name, u.email, au.role, au.status
+		`SELECT u.id, u.first_name, u.last_name, u.email, u.role, u.status,
+		        COALESCE(ARRAY_AGG(up.panel_code ORDER BY up.panel_code) FILTER (WHERE up.panel_code IS NOT NULL), '{}')
+		 FROM users u
+		 LEFT JOIN user_panels up ON up.user_id = u.id
+		 WHERE u.role <> 'customer'
+		 GROUP BY u.id, u.first_name, u.last_name, u.email, u.role, u.status
 		 ORDER BY u.id ASC`,
 	)
 	if err != nil {
@@ -93,12 +94,11 @@ func (r *AdminUserRepository) UpdateRole(ctx context.Context, userID string, rol
 	}
 	defer tx.Rollback(ctx)
 
-	var adminUserID int64
 	var currentRole string
 	if err := tx.QueryRow(ctx,
-		`SELECT id, role FROM admin_users WHERE user_id = $1`,
+		`SELECT role FROM users WHERE id = $1 FOR UPDATE`,
 		userID,
-	).Scan(&adminUserID, &currentRole); err != nil {
+	).Scan(&currentRole); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return auth.ErrUserNotFound
 		}
@@ -109,77 +109,19 @@ func (r *AdminUserRepository) UpdateRole(ctx context.Context, userID string, rol
 	}
 
 	if _, err := tx.Exec(ctx,
-		`UPDATE admin_users SET role = $1, updated_at = now() WHERE id = $2`,
-		role, adminUserID,
+		`UPDATE users SET role = $1, updated_at = now() WHERE id = $2`,
+		role, userID,
 	); err != nil {
 		return err
 	}
-
-	if _, err := tx.Exec(ctx,
-		`DELETE FROM admin_user_panels WHERE admin_user_id = $1`,
-		adminUserID,
-	); err != nil {
+	if err := replaceUserPanelsTx(ctx, tx, userID, permissions); err != nil {
 		return err
 	}
-
-	for _, panel := range permissions {
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO admin_user_panels (admin_user_id, panel_code) VALUES ($1, $2)`,
-			adminUserID, panel,
-		); err != nil {
-			return err
-		}
-	}
-
 	return tx.Commit(ctx)
 }
 
 func (r *AdminUserRepository) UpdatePanels(ctx context.Context, userID string, panels []string, role string) error {
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	var adminUserID int64
-	var currentRole string
-	if err := tx.QueryRow(ctx,
-		`SELECT id, role FROM admin_users WHERE user_id = $1`,
-		userID,
-	).Scan(&adminUserID, &currentRole); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return auth.ErrUserNotFound
-		}
-		return err
-	}
-	if currentRole == auth.RoleAdmin {
-		return auth.ErrIsAdmin
-	}
-
-	if _, err := tx.Exec(ctx,
-		`UPDATE admin_users SET role = $1, updated_at = now() WHERE id = $2`,
-		role, adminUserID,
-	); err != nil {
-		return err
-	}
-
-	if _, err := tx.Exec(ctx,
-		`DELETE FROM admin_user_panels WHERE admin_user_id = $1`,
-		adminUserID,
-	); err != nil {
-		return err
-	}
-
-	for _, panel := range panels {
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO admin_user_panels (admin_user_id, panel_code) VALUES ($1, $2)`,
-			adminUserID, panel,
-		); err != nil {
-			return err
-		}
-	}
-
-	return tx.Commit(ctx)
+	return r.UpdateRole(ctx, userID, role, panels)
 }
 
 func (r *AdminUserRepository) UpdateProfile(ctx context.Context, userID string, user auth.User, role string) error {
@@ -189,12 +131,11 @@ func (r *AdminUserRepository) UpdateProfile(ctx context.Context, userID string, 
 	}
 	defer tx.Rollback(ctx)
 
-	var adminUserID int64
 	var currentRole string
 	if err := tx.QueryRow(ctx,
-		`SELECT id, role FROM admin_users WHERE user_id = $1`,
+		`SELECT role FROM users WHERE id = $1 FOR UPDATE`,
 		userID,
-	).Scan(&adminUserID, &currentRole); err != nil {
+	).Scan(&currentRole); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return auth.ErrUserNotFound
 		}
@@ -206,13 +147,13 @@ func (r *AdminUserRepository) UpdateProfile(ctx context.Context, userID string, 
 
 	if user.Password != "" {
 		_, err = tx.Exec(ctx,
-			`UPDATE users SET first_name = $1, last_name = $2, email = $3, password_hash = $4, updated_at = now() WHERE id = $5`,
-			user.FirstName, user.LastName, user.Email, user.Password, userID,
+			`UPDATE users SET first_name = $1, last_name = $2, email = $3, password_hash = $4, role = $5, updated_at = now() WHERE id = $6`,
+			user.FirstName, user.LastName, user.Email, user.Password, role, userID,
 		)
 	} else {
 		_, err = tx.Exec(ctx,
-			`UPDATE users SET first_name = $1, last_name = $2, email = $3, updated_at = now() WHERE id = $4`,
-			user.FirstName, user.LastName, user.Email, userID,
+			`UPDATE users SET first_name = $1, last_name = $2, email = $3, role = $4, updated_at = now() WHERE id = $5`,
+			user.FirstName, user.LastName, user.Email, role, userID,
 		)
 	}
 	if err != nil {
@@ -223,30 +164,25 @@ func (r *AdminUserRepository) UpdateProfile(ctx context.Context, userID string, 
 		return err
 	}
 
-	if _, err := tx.Exec(ctx,
-		`UPDATE admin_users SET role = $1, updated_at = now() WHERE id = $2`,
-		role, adminUserID,
-	); err != nil {
+	if err := replaceUserPanelsTx(ctx, tx, userID, user.Permissions); err != nil {
 		return err
 	}
+	return tx.Commit(ctx)
+}
 
-	if _, err := tx.Exec(ctx,
-		`DELETE FROM admin_user_panels WHERE admin_user_id = $1`,
-		adminUserID,
-	); err != nil {
+func replaceUserPanelsTx(ctx context.Context, tx pgx.Tx, userID string, panels []string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM user_panels WHERE user_id = $1`, userID); err != nil {
 		return err
 	}
-
-	for _, panel := range user.Permissions {
+	for _, panel := range panels {
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO admin_user_panels (admin_user_id, panel_code) VALUES ($1, $2)`,
-			adminUserID, panel,
+			`INSERT INTO user_panels (user_id, panel_code) VALUES ($1, $2)`,
+			userID, panel,
 		); err != nil {
 			return err
 		}
 	}
-
-	return tx.Commit(ctx)
+	return nil
 }
 
 // Delete elimina definitivamente a un usuario de staff y todos sus datos
@@ -260,7 +196,7 @@ func (r *AdminUserRepository) Delete(ctx context.Context, userID string) error {
 	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		var role string
 		err := tx.QueryRow(ctx,
-			`SELECT role FROM admin_users WHERE user_id = $1 FOR UPDATE`,
+			`SELECT role FROM users WHERE id = $1 FOR UPDATE`,
 			userID,
 		).Scan(&role)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -308,9 +244,8 @@ func deleteUserDependents(ctx context.Context, tx pgx.Tx, userID string) error {
 		{"eliminar historial de cartas", `DELETE FROM cart_reservation_logs WHERE user_id = $1`},
 		{"eliminar historial de productos", `DELETE FROM product_reservation_logs WHERE user_id = $1`},
 		{"eliminar inventario", `DELETE FROM inventory_listings WHERE seller_id = $1`},
-		{"desvincular staff creado", `UPDATE admin_users SET created_by = NULL WHERE created_by = $1`},
-		{"eliminar paneles del staff", `DELETE FROM admin_user_panels WHERE admin_user_id IN (SELECT id FROM admin_users WHERE user_id = $1)`},
-		{"eliminar staff", `DELETE FROM admin_users WHERE user_id = $1`},
+		{"desvincular staff creado", `UPDATE users SET created_by = NULL WHERE created_by = $1`},
+		{"eliminar paneles del staff", `DELETE FROM user_panels WHERE user_id = $1`},
 	}
 	for _, step := range steps {
 		if _, err := tx.Exec(ctx, step.query, userID); err != nil {
@@ -327,10 +262,10 @@ func (r *AdminUserRepository) SetStatus(ctx context.Context, userID string, stat
 		return auth.ErrUserNotFound
 	}
 	tag, err := r.db.Exec(ctx,
-		`UPDATE admin_users
-		 SET status = $2, updated_at = now()
-		 WHERE user_id = $1
-		   AND role <> 'admin'`,
+		`UPDATE users
+		    SET status = $2, updated_at = now()
+		  WHERE id = $1
+		    AND role <> 'admin'`,
 		userID, status,
 	)
 	if err != nil {

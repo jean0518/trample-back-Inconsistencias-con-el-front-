@@ -33,6 +33,13 @@ type Reservation struct {
 	PriceCOP    int64
 	ImageURL    string
 	ExpiresAt   time.Time
+	// Datos de preventa: tipo, límite por usuario y unidades ya compradas por
+	// el usuario (ventas no canceladas). Con límite, MaxQuantity nunca supera
+	// limit − purchased ni para esta línea ni para el selector del carrito.
+	SaleType             string
+	UserLimit            *int
+	AllowsPartialPayment bool
+	Purchased            int
 }
 
 // ReserveInput es lo que se quiere apartar.

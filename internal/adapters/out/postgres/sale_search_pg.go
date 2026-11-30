@@ -115,10 +115,8 @@ func (r *SaleRepository) Search(ctx context.Context, f sale.ListFilter) ([]sale.
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	for i := range out {
-		if err := r.loadItems(ctx, &out[i]); err != nil {
-			return nil, 0, fmt.Errorf("cargar items de la venta %d: %w", out[i].ID, err)
-		}
+	if err := r.loadItemsForSales(ctx, out); err != nil {
+		return nil, 0, fmt.Errorf("cargar items de las ventas: %w", err)
 	}
 	if err := r.loadCreditsForSales(ctx, out); err != nil {
 		return nil, 0, err

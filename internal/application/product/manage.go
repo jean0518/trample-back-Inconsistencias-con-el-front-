@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"trample-back/internal/domain/catalog"
 	"trample-back/internal/domain/product"
@@ -60,6 +61,12 @@ type CreateInput struct {
 	Status   string
 	Language string
 	Game     string
+	// Tipo de producto y configuración de preventa.
+	SaleType             string
+	PresaleStartAt       *time.Time
+	UserLimit            *int
+	AllowsPartialPayment bool
+	AllowsStoreCredit    bool
 	// CategoryIDs son las categorías del juego; nil = ninguna.
 	CategoryIDs *[]int64
 	// ImageURLs y Uploads se mezclan: en total no pueden pasar de MaxImages. Se
@@ -81,13 +88,18 @@ func (uc *ManageUseCase) Create(ctx context.Context, adminID string, in CreateIn
 		return product.Product{}, errors.New("no se pudo identificar al administrador que crea el producto")
 	}
 	valid, err := product.Input{
-		Title:       in.Title,
-		Description: in.Description,
-		PriceCOP:    in.PriceCOP,
-		Stock:       in.Stock,
-		Language:    in.Language,
-		Game:        in.Game,
-		CategoryIDs: in.CategoryIDs,
+		Title:                in.Title,
+		Description:          in.Description,
+		PriceCOP:             in.PriceCOP,
+		Stock:                in.Stock,
+		Language:             in.Language,
+		Game:                 in.Game,
+		SaleType:             in.SaleType,
+		PresaleStartAt:       in.PresaleStartAt,
+		UserLimit:            in.UserLimit,
+		AllowsPartialPayment: in.AllowsPartialPayment,
+		AllowsStoreCredit:    in.AllowsStoreCredit,
+		CategoryIDs:          in.CategoryIDs,
 	}.Validate()
 	if err != nil {
 		return product.Product{}, err
@@ -184,6 +196,18 @@ func (uc *ManageUseCase) BulkUpdate(ctx context.Context, in product.BulkUpdate) 
 		return product.BulkResult{}, fmt.Errorf("la categoría: envía máximo %d categorías a la vez", product.MaxCategoriesPerProduct)
 	}
 	return uc.repo.BulkUpdate(ctx, in)
+}
+
+// ConvertPresales pasa las preventas seleccionadas a venta general.
+func (uc *ManageUseCase) ConvertPresales(ctx context.Context, ids []int64) (int, error) {
+	ids = product.DedupeIDs(ids)
+	if len(ids) == 0 {
+		return 0, errors.New("selecciona al menos una preventa")
+	}
+	if len(ids) > 200 {
+		return 0, errors.New("selecciona máximo 200 productos a la vez")
+	}
+	return uc.repo.ConvertPresales(ctx, ids)
 }
 
 // SetStatus oculta o publica el producto.

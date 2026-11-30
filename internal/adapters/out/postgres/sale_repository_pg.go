@@ -52,7 +52,7 @@ func (r *SaleRepository) Create(ctx context.Context, s sale.Sale) (sale.Sale, er
 		}
 	}
 
-	created, err := insertSale(ctx, tx, s, true)
+	created, err := insertSale(ctx, tx, s, true, false)
 	if err != nil {
 		return sale.Sale{}, err
 	}
@@ -106,36 +106,39 @@ func lockStockTx(ctx context.Context, tx pgx.Tx, items []sale.SaleItem) (bool, e
 // todavía no se cobró nada o lo registra el staff) falla con ErrInsufficientStock.
 // El no estricto (pago aprobado: el dinero ya entró) crea la venta igual pero
 // marcada para revisión, en vez de vender cartas que no existen sin que nadie lo vea.
-func insertSale(ctx context.Context, tx pgx.Tx, s sale.Sale, strict bool) (sale.Sale, error) {
-	short, err := lockStockTx(ctx, tx, s.Items)
-	if err != nil {
-		return sale.Sale{}, err
-	}
-	// Los productos se bloquean después de los listings, siempre en ese orden,
-	// para que dos ventas simultáneas no se interbloqueen.
-	productShort, err := lockProductStockTx(ctx, tx, s.ProductItems)
-	if err != nil {
-		return sale.Sale{}, err
-	}
-	short = short || productShort
-	if short {
-		if strict {
-			return sale.Sale{}, sale.ErrInsufficientStock
+func insertSale(ctx context.Context, tx pgx.Tx, s sale.Sale, strict, stockHeld bool) (sale.Sale, error) {
+	var err error
+	if !stockHeld {
+		short, lerr := lockStockTx(ctx, tx, s.Items)
+		if lerr != nil {
+			return sale.Sale{}, lerr
 		}
-		s.RequiresReview = true
+		productShort, lerr := lockProductStockTx(ctx, tx, s.ProductItems)
+		if lerr != nil {
+			return sale.Sale{}, lerr
+		}
+		short = short || productShort
+		if short {
+			if strict {
+				return sale.Sale{}, sale.ErrInsufficientStock
+			}
+			s.RequiresReview = true
+		}
 	}
 
 	created := s
+	var saleCreated time.Time
 	err = tx.QueryRow(ctx, `
 		INSERT INTO sales (user_id, total_cop, total_usd, shipping_cop, shipping_usd, fulfillment, address, city, phone, payment_method, status, payment_reference, bold_payment_id, paid_at, requires_review, reservation_ids, pickup_deadline, product_reservation_ids)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 		RETURNING id, created_at
 	`, s.UserID, s.TotalCOP, s.TotalUSD, s.ShippingCOP, s.ShippingUSD, s.Fulfillment, s.Address, s.City, s.Phone, s.PaymentMethod, s.Status,
 		nullableStr(s.PaymentReference), nullableStr(s.BoldPaymentID), nullableTime(s.PaidAt), s.RequiresReview, nullableIDs(s.ReservationIDs), nullableTime(s.PickupDeadline), nullableIDs(s.ProductReservationIDs),
-	).Scan(&created.ID, &created.CreatedAt)
+	).Scan(&created.ID, &saleCreated)
 	if err != nil {
 		return sale.Sale{}, fmt.Errorf("crear venta: %w", err)
 	}
+	created.CreatedAt = saleCreated.Format(time.RFC3339)
 
 	created.Items = make([]sale.SaleItem, 0, len(s.Items))
 	for _, it := range s.Items {
@@ -151,8 +154,8 @@ func insertSale(ctx context.Context, tx pgx.Tx, s sale.Sale, strict bool) (sale.
 			       g.code, g.name, e.name, o.id, COALESCE(o.name, '')
 			FROM (SELECT 1) one
 			LEFT JOIN cards c ON c.id = $3
-			LEFT JOIN games g ON g.id = c.game_id
 			LEFT JOIN expansions e ON e.id = c.expansion_id
+			LEFT JOIN games g ON g.id = e.game_id
 			LEFT JOIN inventory_listings il ON il.id = $2
 			LEFT JOIN owners o ON o.id = il.owner_id
 			RETURNING id, listing_id, card_id, card_name, language, quantity, price_cop, price_usd,
@@ -175,23 +178,25 @@ func insertSale(ctx context.Context, tx pgx.Tx, s sale.Sale, strict bool) (sale.
 		return sale.Sale{}, err
 	}
 
-	// Al vender se descuenta el inventario (la carta se consume aquí, no al
-	// reservar): si el listing llega a 0 unidades pasa a 'inactive' y deja de
-	// aparecer en el catálogo público; si le quedan unidades, permanece activo
-	// y vendible. El detalle de la venta queda en el historial de ventas.
-	for _, it := range s.Items {
-		if _, err := tx.Exec(ctx, `
-			UPDATE inventory_listings
-			SET quantity = CASE WHEN quantity - $2 <= 0 THEN 0 ELSE quantity - $2 END,
-			    status = CASE WHEN quantity - $2 <= 0 THEN 'inactive' ELSE status END,
-			    updated_at = now()
-			WHERE id = $1
-		`, it.ListingID, it.Quantity); err != nil {
-			return sale.Sale{}, fmt.Errorf("descontar listing vendido: %w", err)
+	if !stockHeld {
+		// Al vender se descuenta el inventario (la carta se consume aquí, no al
+		// reservar): si el listing llega a 0 unidades pasa a 'inactive' y deja de
+		// aparecer en el catálogo público; si le quedan unidades, permanece activo
+		// y vendible. El detalle de la venta queda en el historial de ventas.
+		for _, it := range s.Items {
+			if _, err := tx.Exec(ctx, `
+				UPDATE inventory_listings
+				SET quantity = CASE WHEN quantity - $2 <= 0 THEN 0 ELSE quantity - $2 END,
+				    status = CASE WHEN quantity - $2 <= 0 THEN 'inactive' ELSE status END,
+				    updated_at = now()
+				WHERE id = $1
+			`, it.ListingID, it.Quantity); err != nil {
+				return sale.Sale{}, fmt.Errorf("descontar listing vendido: %w", err)
+			}
 		}
-	}
-	if err := decrementProductStockTx(ctx, tx, s.ProductItems); err != nil {
-		return sale.Sale{}, err
+		if err := decrementProductStockTx(ctx, tx, s.ProductItems); err != nil {
+			return sale.Sale{}, err
+		}
 	}
 
 	return created, nil
@@ -230,20 +235,39 @@ const saleSelect = `
 	       s.requires_review, s.reservation_ids, COALESCE(s.pickup_deadline, to_timestamp(0)),
 	       COALESCE(s.cancel_requested_at, to_timestamp(0)), COALESCE(s.shipped_at, to_timestamp(0)),
 	       COALESCE(s.carrier, ''), COALESCE(s.tracking_number, ''), COALESCE(s.delivered_at, to_timestamp(0)),
-	       COALESCE(trim(concat_ws(' ', u.first_name, u.last_name)), ''), COALESCE(u.email, '')
+	       COALESCE(trim(concat_ws(' ', u.first_name, u.last_name)), ''), COALESCE(u.email, ''),
+	       (
+	           s.status = 'pending_pickup'
+	           AND NOT EXISTS (
+	               SELECT 1
+	                 FROM sale_product_items spi
+	                 LEFT JOIN products p ON p.id = spi.product_id
+	                WHERE spi.sale_id = s.id
+	                  AND (p.id IS NULL OR p.allows_store_credit = false)
+	           )
+	       ) AS credit_eligible
 	FROM sales s
 	LEFT JOIN users u ON u.id = s.user_id
 `
 
 func scanSale(row pgx.Row) (sale.Sale, error) {
-	var s sale.Sale
+	var (
+		s         sale.Sale
+		createdAt time.Time
+	)
 	err := row.Scan(
 		&s.ID, &s.UserID, &s.TotalCOP, &s.TotalUSD, &s.ShippingCOP, &s.ShippingUSD, &s.Fulfillment, &s.Address,
-		&s.City, &s.Phone, &s.PaymentMethod, &s.Status, &s.CreatedAt,
+		&s.City, &s.Phone, &s.PaymentMethod, &s.Status, &createdAt,
 		&s.PaymentReference, &s.BoldPaymentID, &s.PaidAt, &s.RequiresReview, &s.ReservationIDs, &s.PickupDeadline,
 		&s.CancelRequestedAt, &s.ShippedAt, &s.Carrier, &s.TrackingNumber, &s.DeliveredAt,
-		&s.CustomerName, &s.CustomerEmail,
+		&s.CustomerName, &s.CustomerEmail, &s.CreditEligible,
 	)
+	if err != nil {
+		return s, err
+	}
+	if !createdAt.IsZero() {
+		s.CreatedAt = createdAt.Format(time.RFC3339)
+	}
 	// Las fechas ausentes llegan como epoch (COALESCE): se dejan en cero para
 	// que IsZero() siga significando "no aplica".
 	for _, t := range []*time.Time{&s.PaidAt, &s.PickupDeadline, &s.CancelRequestedAt, &s.ShippedAt, &s.DeliveredAt} {
@@ -251,7 +275,7 @@ func scanSale(row pgx.Row) (sale.Sale, error) {
 			*t = time.Time{}
 		}
 	}
-	return s, err
+	return s, nil
 }
 
 func (r *SaleRepository) loadItems(ctx context.Context, s *sale.Sale) error {
@@ -284,6 +308,86 @@ func (r *SaleRepository) loadItems(ctx context.Context, s *sale.Sale) error {
 	return r.loadProductItems(ctx, s)
 }
 
+// loadItemsForSales carga las líneas de todas las ventas en dos consultas.
+// Evita el N+1 de loadItems, que con una base remota multiplicaba la latencia
+// por cada pedido del listado.
+func (r *SaleRepository) loadItemsForSales(ctx context.Context, sales []sale.Sale) error {
+	if len(sales) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(sales))
+	for i := range sales {
+		ids[i] = sales[i].ID
+	}
+
+	cardItems := make(map[int64][]sale.SaleItem, len(sales))
+	rows, err := r.db.Query(ctx, `
+		SELECT sale_id, id, listing_id, card_id, card_name, language, quantity, price_cop, price_usd,
+		       COALESCE(variant_name, ''), COALESCE(game_code, ''), COALESCE(game_name, ''), COALESCE(expansion_name, ''),
+		       owner_id, COALESCE(owner_name, '')
+		FROM sale_items WHERE sale_id = ANY($1) ORDER BY sale_id, id
+	`, ids)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var (
+			saleID int64
+			it     sale.SaleItem
+		)
+		if err := rows.Scan(&saleID, &it.ID, &it.ListingID, &it.CardID, &it.CardName,
+			&it.Language, &it.Quantity, &it.PriceCOP, &it.PriceUSD,
+			&it.VariantName, &it.GameCode, &it.GameName, &it.ExpansionName,
+			&it.OwnerID, &it.OwnerName); err != nil {
+			rows.Close()
+			return err
+		}
+		cardItems[saleID] = append(cardItems[saleID], it)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	productItems := make(map[int64][]sale.ProductItem, len(sales))
+	rows, err = r.db.Query(ctx, `
+		SELECT sale_id, id, product_id, title, quantity, price_cop
+		FROM sale_product_items WHERE sale_id = ANY($1) ORDER BY sale_id, id
+	`, ids)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var (
+			saleID int64
+			it     sale.ProductItem
+		)
+		if err := rows.Scan(&saleID, &it.ID, &it.ProductID, &it.Title, &it.Quantity, &it.PriceCOP); err != nil {
+			rows.Close()
+			return err
+		}
+		productItems[saleID] = append(productItems[saleID], it)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for i := range sales {
+		if items, ok := cardItems[sales[i].ID]; ok {
+			sales[i].Items = items
+		} else {
+			sales[i].Items = []sale.SaleItem{}
+		}
+		if items, ok := productItems[sales[i].ID]; ok {
+			sales[i].ProductItems = items
+		} else {
+			sales[i].ProductItems = []sale.ProductItem{}
+		}
+	}
+	return nil
+}
+
 // FindByID devuelve una venta con sus items.
 func (r *SaleRepository) FindByID(ctx context.Context, id int64) (sale.Sale, error) {
 	s, err := scanSale(r.db.QueryRow(ctx, saleSelect+` WHERE s.id = $1`, id))
@@ -311,7 +415,8 @@ const checkoutColumns = `reference, user_id::text, total_cop, total_usd, shippin
 	       fulfillment, address, city, phone, items, reservation_ids, status,
 	       COALESCE(sale_id, 0), COALESCE(bold_payment_id, ''), created_at,
 	       COALESCE(paid_at, to_timestamp(0)), expires_at,
-	       product_items, product_reservation_ids, COALESCE(payment_pending_at, to_timestamp(0))`
+	       product_items, product_reservation_ids, COALESCE(payment_pending_at, to_timestamp(0)),
+	       kind, presale_items, presale_total_cop, presale_paid_cop, COALESCE(presale_reservation_id, 0)`
 
 const checkoutSelect = `SELECT ` + checkoutColumns + ` FROM payment_checkouts `
 
@@ -322,15 +427,21 @@ func scanCheckout(row pgx.Row) (sale.CheckoutIntent, error) {
 		c            sale.CheckoutIntent
 		items        []byte
 		productItems []byte
+		presaleItems []byte
+		createdAt    time.Time
 	)
 	err := row.Scan(
 		&c.Reference, &c.UserID, &c.TotalCOP, &c.TotalUSD, &c.ShippingCOP, &c.ShippingUSD,
 		&c.Fulfillment, &c.Address, &c.City, &c.Phone, &items, &c.ReservationIDs, &c.Status,
-		&c.SaleID, &c.BoldPaymentID, &c.CreatedAt, &c.PaidAt, &c.ExpiresAt,
+		&c.SaleID, &c.BoldPaymentID, &createdAt, &c.PaidAt, &c.ExpiresAt,
 		&productItems, &c.ProductReservationIDs, &c.PaymentPendingAt,
+		&c.Kind, &presaleItems, &c.PresaleTotalCOP, &c.PresalePaidCOP, &c.PresaleReservationID,
 	)
 	if err != nil {
 		return sale.CheckoutIntent{}, err
+	}
+	if !createdAt.IsZero() {
+		c.CreatedAt = createdAt.Format(time.RFC3339)
 	}
 	for _, t := range []*time.Time{&c.PaidAt, &c.PaymentPendingAt} {
 		if t.Unix() == 0 {
@@ -342,6 +453,11 @@ func scanCheckout(row pgx.Row) (sale.CheckoutIntent, error) {
 	}
 	if err := json.Unmarshal(productItems, &c.ProductItems); err != nil {
 		return sale.CheckoutIntent{}, fmt.Errorf("leer productos del checkout %s: %w", c.Reference, err)
+	}
+	if len(presaleItems) > 0 && string(presaleItems) != "null" {
+		if err := json.Unmarshal(presaleItems, &c.PresaleItems); err != nil {
+			return sale.CheckoutIntent{}, fmt.Errorf("leer preventa del checkout %s: %w", c.Reference, err)
+		}
 	}
 	return c, nil
 }
@@ -364,20 +480,29 @@ func (r *SaleRepository) CreateCheckout(ctx context.Context, c sale.CheckoutInte
 	if len(productItems) == 0 || string(productItems) == "null" {
 		productItems = []byte("[]")
 	}
+	presaleItems, err := json.Marshal(c.PresaleItems)
+	if err != nil {
+		return sale.CheckoutIntent{}, fmt.Errorf("serializar preventa del checkout: %w", err)
+	}
+	if len(presaleItems) == 0 || string(presaleItems) == "null" {
+		presaleItems = []byte("[]")
+	}
 
-	var createdAt string
+	var createdAt time.Time
 	err = r.db.QueryRow(ctx, `
 		INSERT INTO payment_checkouts
 			(reference, user_id, fulfillment, address, city, phone,
 			 total_cop, total_usd, shipping_cop, shipping_usd,
 			 items, reservation_ids, status, expires_at,
-			 product_items, product_reservation_ids)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15::jsonb, $16)
+			 product_items, product_reservation_ids,
+			 kind, presale_items, presale_total_cop, presale_paid_cop)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15::jsonb, $16, $17, $18::jsonb, $19, $20)
 		RETURNING created_at
 	`, c.Reference, c.UserID, c.Fulfillment, c.Address, c.City, c.Phone,
 		c.TotalCOP, c.TotalUSD, c.ShippingCOP, c.ShippingUSD,
 		string(items), nullableIDs(c.ReservationIDs), sale.CheckoutOpen, c.ExpiresAt,
 		string(productItems), nullableIDs(c.ProductReservationIDs),
+		kindOrDefault(c.Kind), string(presaleItems), c.PresaleTotalCOP, c.PresalePaidCOP,
 	).Scan(&createdAt)
 	if err != nil {
 		// Índice único parcial: un solo checkout abierto por usuario. Si dos
@@ -391,9 +516,17 @@ func (r *SaleRepository) CreateCheckout(ctx context.Context, c sale.CheckoutInte
 	}
 
 	created := c
+	created.Kind = kindOrDefault(c.Kind)
 	created.Status = sale.CheckoutOpen
-	created.CreatedAt = createdAt
+	created.CreatedAt = createdAt.Format(time.RFC3339)
 	return created, nil
+}
+
+func kindOrDefault(kind string) string {
+	if kind == "" {
+		return sale.CheckoutKindSale
+	}
+	return kind
 }
 
 // ExtendCheckout corre la expiración de un checkout abierto. Si ya no está
@@ -450,74 +583,87 @@ func (r *SaleRepository) FindOpenCheckoutByUser(ctx context.Context, userID stri
 //
 // Es idempotente porque la pasarela reintenta el mismo evento hasta 5 veces: si
 // el checkout ya estaba pagado se devuelve el pedido que se creó la primera vez.
-func (r *SaleRepository) ApprovePayment(ctx context.Context, reference, paymentID string, paidCOP int64) (sale.Sale, error) {
+func (r *SaleRepository) ApprovePayment(ctx context.Context, reference, paymentID string, paidCOP int64) (sale.PaymentApproval, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return sale.Sale{}, err
+		return sale.PaymentApproval{}, err
 	}
 	defer tx.Rollback(ctx)
 
 	c, err := scanCheckout(tx.QueryRow(ctx, checkoutSelect+` WHERE reference = $1 FOR UPDATE`, reference))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return sale.Sale{}, sale.ErrPaymentNotFound
+			return sale.PaymentApproval{}, sale.ErrPaymentNotFound
 		}
-		return sale.Sale{}, fmt.Errorf("buscar checkout a aprobar: %w", err)
+		return sale.PaymentApproval{}, fmt.Errorf("buscar checkout a aprobar: %w", err)
 	}
 
 	// Ya se había aplicado (webhook repetido o doble consulta): no se toca nada.
-	if c.Status == sale.CheckoutPaid && c.SaleID != 0 {
+	if c.Status == sale.CheckoutPaid && (c.SaleID != 0 || c.PresaleReservationID != 0) {
 		if err := tx.Commit(ctx); err != nil {
-			return sale.Sale{}, err
+			return sale.PaymentApproval{}, err
 		}
-		return r.FindByID(ctx, c.SaleID)
+		approval := sale.PaymentApproval{}
+		if c.SaleID != 0 {
+			s, err := r.FindByID(ctx, c.SaleID)
+			if err != nil {
+				return sale.PaymentApproval{}, err
+			}
+			approval.Sale = &s
+		}
+		if c.PresaleReservationID != 0 {
+			res, err := r.FindPresaleReservationByID(ctx, c.PresaleReservationID)
+			if err != nil {
+				return sale.PaymentApproval{}, err
+			}
+			approval.PresaleReservation = &res
+		}
+		return approval, nil
 	}
 
 	// RN-CAR-03: el carrito no apartó stock, así que hay que comprobarlo justo
-	// antes de crear la venta. Los locks se mantienen hasta el commit, de modo
-	// que ninguna otra venta puede llevarse las unidades entre la comprobación
-	// y el descuento. Si falta stock no se crea pedido y el checkout queda
-	// rechazado.
+	// antes de crear la venta/reserva. Los locks se mantienen hasta el commit.
 	short, err := lockStockTx(ctx, tx, c.Items)
 	if err != nil {
-		return sale.Sale{}, err
+		return sale.PaymentApproval{}, err
 	}
-	productShort, err := lockProductStockTx(ctx, tx, c.ProductItems)
+	allProducts := append(append([]sale.ProductItem{}, c.ProductItems...), c.PresaleItems...)
+	productShort, err := lockProductStockTx(ctx, tx, allProducts)
 	if err != nil {
-		return sale.Sale{}, err
+		return sale.PaymentApproval{}, err
 	}
 	if short || productShort {
 		if _, err := tx.Exec(ctx, `
 			UPDATE payment_checkouts SET status = $2 WHERE reference = $1
 		`, reference, sale.CheckoutFailed); err != nil {
-			return sale.Sale{}, fmt.Errorf("rechazar checkout sin stock: %w", err)
+			return sale.PaymentApproval{}, fmt.Errorf("rechazar checkout sin stock: %w", err)
 		}
 		if err := tx.Commit(ctx); err != nil {
-			return sale.Sale{}, err
+			return sale.PaymentApproval{}, err
 		}
-		return sale.Sale{}, sale.ErrInsufficientStock
+		return sale.PaymentApproval{}, sale.ErrInsufficientStock
 	}
 
-	// Confirmar las líneas del carrito que sostenían el pago. Si alguna se
-	// quitó mientras el cliente pagaba, el pedido se crea igual y se marca para
-	// revisión manual: el dinero ya entró y hay que resolverlo a mano.
+	// Consumir las líneas del carrito. Si alguna se quitó mientras el cliente
+	// pagaba, el pedido se crea igual y se marca para revisión manual.
 	review, err := confirmReservationsTx(ctx, tx, c.ReservationIDs)
 	if err != nil {
-		return sale.Sale{}, err
+		return sale.PaymentApproval{}, err
 	}
 	productReview, err := confirmProductReservationsTx(ctx, tx, c.ProductReservationIDs)
 	if err != nil {
-		return sale.Sale{}, err
+		return sale.PaymentApproval{}, err
 	}
 	review = review || productReview
-	// También se revisa a mano un pago que llega cuando el checkout ya no estaba
-	// abierto (venció, falló o se reemplazó por un carrito nuevo) o cuyo monto no
-	// coincide con el del pedido: el dinero entró, pero algo no es lo esperado.
 	if c.Status != sale.CheckoutOpen {
 		review = true
 	}
 	if paidCOP > 0 && paidCOP != c.TotalCOP {
 		review = true
+	}
+
+	if c.Kind == sale.CheckoutKindPresaleDeposit {
+		return r.approvePresaleDepositTx(ctx, tx, c, paymentID, review)
 	}
 
 	created, err := insertSale(ctx, tx, sale.Sale{
@@ -541,20 +687,17 @@ func (r *SaleRepository) ApprovePayment(ctx context.Context, reference, paymentI
 
 		ProductItems:          c.ProductItems,
 		ProductReservationIDs: c.ProductReservationIDs,
-	}, true)
+	}, true, false)
 	if err != nil {
-		return sale.Sale{}, err
+		return sale.PaymentApproval{}, err
 	}
 
-	// Una recogida pagada en línea se da por entregada, igual que una recogida
-	// pagada en el local (MarkPickupPaid). Los estados de "pendiente de recoger"
-	// llegan con la migración de la base de datos.
 	if deliveredOnApproval(c.Fulfillment, review) {
 		if err := tx.QueryRow(ctx,
 			`UPDATE sales SET delivered_at = now() WHERE id = $1 RETURNING delivered_at`,
 			created.ID,
 		).Scan(&created.DeliveredAt); err != nil {
-			return sale.Sale{}, fmt.Errorf("marcar recogida %d como entregada: %w", created.ID, err)
+			return sale.PaymentApproval{}, fmt.Errorf("marcar recogida %d como entregada: %w", created.ID, err)
 		}
 	}
 
@@ -563,14 +706,14 @@ func (r *SaleRepository) ApprovePayment(ctx context.Context, reference, paymentI
 		SET status = $2, sale_id = $3, bold_payment_id = $4, paid_at = now()
 		WHERE reference = $1
 	`, reference, sale.CheckoutPaid, created.ID, nullableStr(paymentID)); err != nil {
-		return sale.Sale{}, fmt.Errorf("marcar checkout como pagado: %w", err)
+		return sale.PaymentApproval{}, fmt.Errorf("marcar checkout como pagado: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return sale.Sale{}, err
+		return sale.PaymentApproval{}, err
 	}
 	created.JustCreated = true
-	return created, nil
+	return sale.PaymentApproval{Sale: &created}, nil
 }
 
 // deliveredOnApproval dice si un pago aprobado deja el pedido como entregado:
@@ -808,11 +951,8 @@ func (r *SaleRepository) ListByUser(ctx context.Context, userID string, limit, o
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// Carga items de cada venta.
-	for i := range out {
-		if err := r.loadItems(ctx, &out[i]); err != nil {
-			return nil, fmt.Errorf("cargar items de venta %d: %w", out[i].ID, err)
-		}
+	if err := r.loadItemsForSales(ctx, out); err != nil {
+		return nil, fmt.Errorf("cargar items de las ventas: %w", err)
 	}
 	// El crédito incluye notas internas y el admin aprobador; no se expone en
 	// el historial del cliente. El estado `credit` sí queda visible en la venta.

@@ -14,6 +14,7 @@ import (
 	"trample-back/internal/domain/auth"
 	"trample-back/internal/domain/payment"
 	"trample-back/internal/domain/sale"
+	"trample-back/internal/ports/out"
 )
 
 type SaleHandler struct {
@@ -26,6 +27,7 @@ type SaleHandler struct {
 	fulfillment *appSale.FulfillmentUseCase
 	orders      *appSale.AdminOrdersUseCase
 	credits     *appSale.StoreCreditsUseCase
+	presales    out.SaleRepository
 }
 
 func NewSaleHandler(
@@ -38,8 +40,9 @@ func NewSaleHandler(
 	fulfillment *appSale.FulfillmentUseCase,
 	orders *appSale.AdminOrdersUseCase,
 	credits *appSale.StoreCreditsUseCase,
+	presales out.SaleRepository,
 ) *SaleHandler {
-	return &SaleHandler{confirm: confirm, checkout: checkout, list: list, stats: stats, checkStatus: checkStatus, pickups: pickups, fulfillment: fulfillment, orders: orders, credits: credits}
+	return &SaleHandler{confirm: confirm, checkout: checkout, list: list, stats: stats, checkStatus: checkStatus, pickups: pickups, fulfillment: fulfillment, orders: orders, credits: credits, presales: presales}
 }
 
 // canSeeAllSales indica si el usuario puede consultar el historial completo de
@@ -124,8 +127,9 @@ type saleResponse struct {
 	// DeliveredAt: entregado por la transportadora o recogido en la tienda.
 	DeliveredAt string `json:"delivered_at,omitempty"`
 	// Credit es la cuenta por cobrar del pedido, si la tiene.
-	Credit *creditResponse    `json:"credit,omitempty"`
-	Items  []saleItemResponse `json:"items"`
+	Credit         *creditResponse    `json:"credit,omitempty"`
+	CreditEligible bool               `json:"credit_eligible"`
+	Items          []saleItemResponse `json:"items"`
 	// ProductItems son las líneas de productos propios de la tienda (siempre
 	// presente; vacío si el pedido es solo de cartas).
 	ProductItems []productItemResponse `json:"product_items"`
@@ -228,6 +232,7 @@ func newSaleResponse(s sale.Sale) saleResponse {
 		TrackingNumber:    s.TrackingNumber,
 		DeliveredAt:       formatTime(s.DeliveredAt),
 		Credit:            newCreditResponse(s.Credit),
+		CreditEligible:    s.CreditEligible,
 		Items:             items,
 		ProductItems:      productItems,
 	}
@@ -267,6 +272,7 @@ type confirmSaleRequest struct {
 	City                  string  `json:"city"`           // requerido si shipping
 	Phone                 string  `json:"phone"`          // requerido si shipping
 	PaymentMethod         string  `json:"payment_method"` // efectivo | transferencia (staff) | tienda (recogida pagada en el local); el checkout fuerza bold
+	PresaleDepositCOP     *int64  `json:"presale_deposit_cop"`
 }
 
 // confirmInputFromRequest traduce el body a la entrada del dominio. PayerEmail
@@ -274,13 +280,14 @@ type confirmSaleRequest struct {
 // pasarela sin confiar en lo que mande el cliente.
 func confirmInputFromRequest(r *http.Request, user AuthUser, body confirmSaleRequest, isStaff bool) sale.ConfirmInput {
 	return sale.ConfirmInput{
-		UserID:        user.ID,
-		Fulfillment:   body.Fulfillment,
-		Address:       body.Address,
-		City:          body.City,
-		Phone:         body.Phone,
-		PaymentMethod: body.PaymentMethod,
-		IsAdmin:       isStaff,
+		UserID:            user.ID,
+		Fulfillment:       body.Fulfillment,
+		Address:           body.Address,
+		City:              body.City,
+		Phone:             body.Phone,
+		PaymentMethod:     body.PaymentMethod,
+		IsAdmin:           isStaff,
+		PresaleDepositCOP: body.PresaleDepositCOP,
 
 		ProductReservationIDs: body.ProductReservationIDs,
 		PayerEmail:            user.Email,
@@ -406,14 +413,16 @@ func respondSaleError(w http.ResponseWriter, err error) {
 		Error(w, http.StatusBadRequest, "el carrito no tiene items para confirmar")
 	case errors.Is(err, sale.ErrInvalidInput):
 		Error(w, http.StatusBadRequest, "datos de la venta inválidos")
+	case errors.Is(err, sale.ErrPartialPaymentTooLow), errors.Is(err, sale.ErrPartialPaymentInvalid):
+		Error(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, sale.ErrCreditPayment):
 		Error(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, sale.ErrReservationExpired), errors.Is(err, sale.ErrCheckoutConflict),
-		errors.Is(err, sale.ErrInsufficientStock), errors.Is(err, sale.ErrNotPendingPickup),
+		errors.Is(err, sale.ErrInsufficientStock), errors.Is(err, sale.ErrUserLimitExceeded), errors.Is(err, sale.ErrNotPendingPickup),
 		errors.Is(err, sale.ErrCancelAlreadyRequested), errors.Is(err, sale.ErrNoCancelRequest),
 		errors.Is(err, sale.ErrNotShippable), errors.Is(err, sale.ErrNotInReview),
 		errors.Is(err, sale.ErrOrderNotEditable), errors.Is(err, sale.ErrCreditExists),
-		errors.Is(err, sale.ErrCreditNotOpen):
+		errors.Is(err, sale.ErrCreditNotOpen), errors.Is(err, sale.ErrCreditNotEligible):
 		Error(w, http.StatusConflict, err.Error())
 	case errors.Is(err, sale.ErrPaymentNotFound), errors.Is(err, sale.ErrCreditNotFound):
 		Error(w, http.StatusNotFound, err.Error())
@@ -439,8 +448,9 @@ type paymentStatusResponse struct {
 	Status    string `json:"status"`
 	// GatewayStatus aparece cuando el último intento fue rechazado: el checkout
 	// sigue "open" (se puede reintentar) pero el frontend debe avisar del fallo.
-	GatewayStatus string        `json:"gateway_status,omitempty"`
-	Sale          *saleResponse `json:"sale,omitempty"`
+	GatewayStatus      string                   `json:"gateway_status,omitempty"`
+	Sale               *saleResponse            `json:"sale,omitempty"`
+	PresaleReservation *sale.PresaleReservation `json:"presale_reservation,omitempty"`
 }
 
 // CheckPaymentStatus consulta a la pasarela si el pago de un checkout ya entró.
@@ -485,6 +495,7 @@ func (h *SaleHandler) CheckPaymentStatus(w http.ResponseWriter, r *http.Request)
 		s := newSaleResponse(*status.Sale)
 		resp.Sale = &s
 	}
+	resp.PresaleReservation = status.PresaleReservation
 	JSON(w, http.StatusOK, resp)
 }
 
@@ -1227,4 +1238,59 @@ func creditIDParam(w http.ResponseWriter, r *http.Request) (int64, bool) {
 		return 0, false
 	}
 	return id, true
+}
+
+// ListPresaleReservations devuelve las reservas de preventa del cliente.
+func (h *SaleHandler) ListPresaleReservations(w http.ResponseWriter, r *http.Request) {
+	user, ok := AuthFromContext(r.Context())
+	if !ok {
+		Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	items, err := h.presales.ListPresaleReservationsByUser(r.Context(), user.ID)
+	if err != nil {
+		respondSaleError(w, err)
+		return
+	}
+	JSON(w, http.StatusOK, items)
+}
+
+// ListAdminPresaleReservations lista las reservas de preventa para el panel.
+func (h *SaleHandler) ListAdminPresaleReservations(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	items, err := h.presales.ListPresaleReservations(r.Context(), limit, offset)
+	if err != nil {
+		respondSaleError(w, err)
+		return
+	}
+	JSON(w, http.StatusOK, items)
+}
+
+// RegisterPresalePayment registra un abono en tienda.
+func (h *SaleHandler) RegisterPresalePayment(w http.ResponseWriter, r *http.Request) {
+	user, ok := AuthFromContext(r.Context())
+	if !ok {
+		Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		Error(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	var body struct {
+		AmountCOP int64  `json:"amount_cop"`
+		Method    string `json:"method"`
+	}
+	if err := Decode(r, &body); err != nil {
+		Error(w, http.StatusBadRequest, "body inválido")
+		return
+	}
+	res, err := h.presales.RegisterPresalePayment(r.Context(), id, body.AmountCOP, body.Method, user.ID)
+	if err != nil {
+		respondSaleError(w, err)
+		return
+	}
+	JSON(w, http.StatusOK, res)
 }

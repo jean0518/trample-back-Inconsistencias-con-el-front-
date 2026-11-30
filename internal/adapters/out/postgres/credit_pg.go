@@ -171,6 +171,21 @@ func (r *SaleRepository) CreateStoreCredit(ctx context.Context, input sale.NewCr
 	if status != sale.StatusPendingPickup {
 		return sale.StoreCredit{}, sale.ErrNotPendingPickup
 	}
+	var eligible bool
+	if err := tx.QueryRow(ctx, `
+		SELECT NOT EXISTS (
+		    SELECT 1
+		      FROM sale_product_items spi
+		      LEFT JOIN products p ON p.id = spi.product_id
+		     WHERE spi.sale_id = $1
+		       AND (p.id IS NULL OR p.allows_store_credit = false)
+		)
+	`, input.SaleID).Scan(&eligible); err != nil {
+		return sale.StoreCredit{}, fmt.Errorf("validar productos para crédito del pedido %d: %w", input.SaleID, err)
+	}
+	if !eligible {
+		return sale.StoreCredit{}, sale.ErrCreditNotEligible
+	}
 	if input.InitialCOP > total {
 		return sale.StoreCredit{}, sale.ErrCreditPayment
 	}

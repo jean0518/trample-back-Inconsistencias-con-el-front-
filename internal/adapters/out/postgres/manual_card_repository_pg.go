@@ -49,7 +49,7 @@ func (r *ManualCardRepositoryPG) UpsertManualCard(ctx context.Context, card cata
 			return err
 		}
 
-		cardID, cardCreated, storedName, err := upsertCard(ctx, tx, gameID, expansionID, card)
+		cardID, cardCreated, storedName, err := upsertCard(ctx, tx, expansionID, card)
 		if err != nil {
 			return err
 		}
@@ -125,18 +125,17 @@ func resolveExpansion(ctx context.Context, tx pgx.Tx, gameID int64, card catalog
 // nombre canónico que quedó guardado: si la carta ya venía de Scrydex, su
 // nombre es el de la API y el frontend debe mostrar ese, no el que escribió el
 // staff a mano.
-func upsertCard(ctx context.Context, tx pgx.Tx, gameID, expansionID int64, card catalog.ManualCard) (cardID int64, created bool, storedName string, err error) {
+func upsertCard(ctx context.Context, tx pgx.Tx, expansionID int64, card catalog.ManualCard) (cardID int64, created bool, storedName string, err error) {
 	const q = `
-		INSERT INTO cards (game_id, expansion_id, external_id, name, number, rarity, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, now())
-		ON CONFLICT (game_id, external_id) DO UPDATE SET
+		INSERT INTO cards (expansion_id, external_id, name, number, rarity, updated_at)
+		VALUES ($1, $2, $3, $4, $5, now())
+		ON CONFLICT (expansion_id, external_id) DO UPDATE SET
 			name         = EXCLUDED.name,
 			number       = EXCLUDED.number,
 			rarity       = EXCLUDED.rarity,
-			expansion_id = EXCLUDED.expansion_id,
 			updated_at   = now()
 		RETURNING id, name, (xmax = 0) AS created`
-	if err := tx.QueryRow(ctx, q, gameID, expansionID, card.ExternalID, card.Name, card.Number, card.Rarity).Scan(&cardID, &storedName, &created); err != nil {
+	if err := tx.QueryRow(ctx, q, expansionID, card.ExternalID, card.Name, card.Number, card.Rarity).Scan(&cardID, &storedName, &created); err != nil {
 		return 0, false, "", fmt.Errorf("no se pudo guardar la carta: %w", err)
 	}
 	return cardID, created, storedName, nil

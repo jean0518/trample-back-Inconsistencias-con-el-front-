@@ -218,11 +218,11 @@ func (uc *ManualListingUseCase) Execute(ctx context.Context, sellerID string, in
 		ImageURL:    imageSource.URL,
 	}
 
-	// La imagen subida se guarda en la base y se sirve desde
-	// /card-images/{id}, igual que el catálogo resuelve las de Scrydex. Si en
-	// cambio llegó una URL, se enlaza tal cual para que la carta no se quede
-	// sin frontal: validarla sin guardarla devolvería una respuesta anunciando
-	// una imagen que el catálogo nunca llegaría a mostrar.
+	// La imagen subida va al almacenamiento externo (R2) y card_images queda
+	// apuntando a su URL pública. Si en cambio llegó una URL, se enlaza tal cual
+	// para que la carta no se quede sin frontal: validarla sin guardarla
+	// devolvería una respuesta anunciando una imagen que el catálogo nunca
+	// llegaría a mostrar.
 	switch {
 	case !imageSource.Upload.IsEmpty():
 		imageURL, err := uc.images.Store(ctx, cardResult.CardID, imageSource.Upload)

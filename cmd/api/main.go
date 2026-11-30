@@ -171,6 +171,7 @@ func main() {
 	}
 	// Los avisos de pedidos llegan a todos los usuarios con rol admin.
 	purchaseNotifier := appSale.NewPurchaseNotifier(userRepo, mailer).WithAdmins(userRepo)
+	manageProductsUC.WithPresaleAvailability(saleRepo, purchaseNotifier)
 	verifyEmailUC := appAuth.NewVerifyEmailUseCase(userRepo, mailer, cfg.FrontendURL)
 	registerUC := appAuth.NewRegisterUseCase(userRepo, verifyEmailUC)
 	passwordResetUC := appAuth.NewPasswordResetUseCase(userRepo, mailer, cfg.FrontendURL)

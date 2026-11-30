@@ -374,6 +374,7 @@ func (r *SaleRepository) loadItemsForSales(ctx context.Context, sales []sale.Sal
 	productItems := make(map[int64][]sale.ProductItem, len(sales))
 	rows, err = r.db.Query(ctx, `
 		SELECT spi.sale_id, spi.id, spi.product_id, spi.title, spi.quantity, spi.price_cop,
+		       spi.presale, (spi.presale_ready_at IS NOT NULL),
 		       COALESCE((SELECT pi.url FROM product_images pi
 		                  WHERE pi.product_id = spi.product_id AND pi.url <> ''
 		                  ORDER BY pi.position LIMIT 1), '')
@@ -387,7 +388,8 @@ func (r *SaleRepository) loadItemsForSales(ctx context.Context, sales []sale.Sal
 			saleID int64
 			it     sale.ProductItem
 		)
-		if err := rows.Scan(&saleID, &it.ID, &it.ProductID, &it.Title, &it.Quantity, &it.PriceCOP, &it.ImageURL); err != nil {
+		if err := rows.Scan(&saleID, &it.ID, &it.ProductID, &it.Title, &it.Quantity, &it.PriceCOP,
+			&it.Presale, &it.PresaleReady, &it.ImageURL); err != nil {
 			rows.Close()
 			return err
 		}

@@ -204,6 +204,11 @@ type ProductItem struct {
 	Title     string `json:"title"`
 	Quantity  int    `json:"quantity"`
 	PriceCOP  int64  `json:"price_cop"`
+	// Presale se fija al vender: la línea era una preventa en ese momento.
+	// PresaleReady se activa cuando el producto pasa a venta general y la
+	// unidad queda lista para despacho o recogida.
+	Presale      bool `json:"presale,omitempty"`
+	PresaleReady bool `json:"presale_ready,omitempty"`
 	// ImageURL es la primera imagen del producto por posición; vacía si el
 	// producto se eliminó.
 	ImageURL string `json:"image_url,omitempty"`

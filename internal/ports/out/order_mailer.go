@@ -15,6 +15,9 @@ type OrderMailer interface {
 	// confirmado: el pago sigue en proceso o hay que confirmar la disponibilidad.
 	// La confirmación llega después con SendOrderConfirmed.
 	SendOrderReceived(ctx context.Context, to, name string, s sale.Sale, reason ReceivedReason) error
+	// SendPresaleAvailable avisa que las líneas de preventa del pedido ya están
+	// disponibles para envío o recogida en tienda.
+	SendPresaleAvailable(ctx context.Context, to, name string, s sale.Sale) error
 	// SendPickupReserved avisa que el pedido de recogida quedó apartado y que se
 	// paga en la tienda antes de s.PickupDeadline.
 	SendPickupReserved(ctx context.Context, to, name string, s sale.Sale) error

@@ -357,14 +357,16 @@ func priceCart(
 			}
 			cart.totalCOP += it.PriceCOP * int64(it.Quantity)
 			productID := it.ProductID
+			isPresale := it.SaleType == product.SaleTypePresale
 			item := sale.ProductItem{
 				ProductID: &productID,
 				Title:     it.Title,
 				Quantity:  it.Quantity,
 				PriceCOP:  it.PriceCOP,
+				Presale:   isPresale,
 			}
 			cart.productItems = append(cart.productItems, item)
-			if it.SaleType == product.SaleTypePresale && it.AllowsPartialPayment {
+			if isPresale && it.AllowsPartialPayment {
 				cart.presaleItems = append(cart.presaleItems, item)
 				cart.presaleTotalCOP += it.PriceCOP * int64(it.Quantity)
 			} else {

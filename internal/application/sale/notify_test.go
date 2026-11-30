@@ -27,6 +27,7 @@ func (a fakeAdmins) ListAdminEmails(context.Context) ([]string, error) { return 
 type fakeMailer struct {
 	confirmed, received, reserved, reminded, cancelled atomic.Int32
 	cancelReq, cancelRej, shipped, delivered, failed   atomic.Int32
+	presaleAvailable                                   atomic.Int32
 	admin, alerts                                      atomic.Int32
 
 	mu             sync.Mutex
@@ -46,6 +47,10 @@ func (m *fakeMailer) SendOrderReceived(_ context.Context, _, _ string, _ sale.Sa
 	m.lastReceived = r
 	m.mu.Unlock()
 	m.received.Add(1)
+	return nil
+}
+func (m *fakeMailer) SendPresaleAvailable(context.Context, string, string, sale.Sale) error {
+	m.presaleAvailable.Add(1)
 	return nil
 }
 func (m *fakeMailer) SendPickupReserved(context.Context, string, string, sale.Sale) error {

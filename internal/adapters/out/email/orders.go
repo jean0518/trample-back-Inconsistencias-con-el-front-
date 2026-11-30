@@ -53,11 +53,13 @@ type view struct {
 	Reference string
 
 	// Pedido.
-	Lines      []orderLine
-	Shipping   string // vacío si es recogida
-	Total      string
-	TotalLabel string
-	Delivery   string
+	Lines        []orderLine
+	PresaleLines []orderLine // solo las líneas de preventa que ya están listas
+	Shipping     string      // vacío si es recogida
+	Total        string
+	TotalLabel   string
+	Delivery     string
+	Pickup       bool // el pedido se recoge en tienda
 
 	// Estado.
 	Voided   bool

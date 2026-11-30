@@ -153,6 +153,17 @@ func (n *PurchaseNotifier) CancelRejected(s sale.Sale) {
 	})
 }
 
+// PresaleAvailable avisa que las líneas de preventa del pedido ya están
+// disponibles y que se enviarán o podrán recogerse según la entrega elegida.
+func (n *PurchaseNotifier) PresaleAvailable(s sale.Sale) {
+	if n == nil {
+		return
+	}
+	n.deliver(s.UserID, "preventa disponible", func(ctx context.Context, to, name string) error {
+		return n.mailer.SendPresaleAvailable(ctx, to, name, s)
+	})
+}
+
 // OrderShipped avisa al cliente de que su pedido salió.
 func (n *PurchaseNotifier) OrderShipped(s sale.Sale) {
 	if n == nil {

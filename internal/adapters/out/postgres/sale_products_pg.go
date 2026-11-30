@@ -66,11 +66,11 @@ func insertProductItemsTx(ctx context.Context, tx pgx.Tx, saleID int64, items []
 	for _, it := range items {
 		var saved sale.ProductItem
 		err := tx.QueryRow(ctx, `
-			INSERT INTO sale_product_items (sale_id, product_id, title, quantity, price_cop)
-			VALUES ($1, (SELECT id FROM products WHERE id = $2), $3, $4, $5)
-			RETURNING id, product_id, title, quantity, price_cop`,
-			saleID, it.ProductID, it.Title, it.Quantity, it.PriceCOP).
-			Scan(&saved.ID, &saved.ProductID, &saved.Title, &saved.Quantity, &saved.PriceCOP)
+			INSERT INTO sale_product_items (sale_id, product_id, title, quantity, price_cop, presale)
+			VALUES ($1, (SELECT id FROM products WHERE id = $2), $3, $4, $5, $6)
+			RETURNING id, product_id, title, quantity, price_cop, presale`,
+			saleID, it.ProductID, it.Title, it.Quantity, it.PriceCOP, it.Presale).
+			Scan(&saved.ID, &saved.ProductID, &saved.Title, &saved.Quantity, &saved.PriceCOP, &saved.Presale)
 		if err != nil {
 			return nil, fmt.Errorf("crear item de producto de la venta: %w", err)
 		}
@@ -117,6 +117,7 @@ func restoreProductStockTx(ctx context.Context, tx pgx.Tx, saleID int64) error {
 func (r *SaleRepository) loadProductItems(ctx context.Context, s *sale.Sale) error {
 	rows, err := r.db.Query(ctx, `
 		SELECT spi.id, spi.product_id, spi.title, spi.quantity, spi.price_cop,
+		       spi.presale, (spi.presale_ready_at IS NOT NULL),
 		       COALESCE((SELECT pi.url FROM product_images pi
 		                  WHERE pi.product_id = spi.product_id AND pi.url <> ''
 		                  ORDER BY pi.position LIMIT 1), '')
@@ -129,13 +130,52 @@ func (r *SaleRepository) loadProductItems(ctx context.Context, s *sale.Sale) err
 	var items []sale.ProductItem
 	for rows.Next() {
 		var it sale.ProductItem
-		if err := rows.Scan(&it.ID, &it.ProductID, &it.Title, &it.Quantity, &it.PriceCOP, &it.ImageURL); err != nil {
+		if err := rows.Scan(&it.ID, &it.ProductID, &it.Title, &it.Quantity, &it.PriceCOP,
+			&it.Presale, &it.PresaleReady, &it.ImageURL); err != nil {
 			return err
 		}
 		items = append(items, it)
 	}
 	s.ProductItems = items
 	return rows.Err()
+}
+
+// MarkPresaleItemsReady marca como disponibles las líneas de preventa de los
+// productos que ya pasaron a venta general. Devuelve los pedidos afectados una
+// sola vez para que el caso de uso les envíe el aviso de disponibilidad.
+func (r *SaleRepository) MarkPresaleItemsReady(ctx context.Context, productIDs []int64) ([]int64, error) {
+	if len(productIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := r.db.Query(ctx, `
+		WITH ready AS (
+			UPDATE sale_product_items spi
+			   SET presale_ready_at = now()
+			  FROM products p, sales s
+			 WHERE p.id = spi.product_id
+			   AND s.id = spi.sale_id
+			   AND p.id = ANY($1)
+			   AND p.sale_type = 'general'
+			   AND spi.presale
+			   AND spi.presale_ready_at IS NULL
+			   AND s.status <> 'cancelled'
+			RETURNING spi.sale_id
+		)
+		SELECT DISTINCT sale_id FROM ready ORDER BY sale_id`, productIDs)
+	if err != nil {
+		return nil, fmt.Errorf("marcar productos de preventa disponibles: %w", err)
+	}
+	defer rows.Close()
+
+	var saleIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		saleIDs = append(saleIDs, id)
+	}
+	return saleIDs, rows.Err()
 }
 
 // confirmProductReservationsStrictTx confirma TODAS las reservas de producto del

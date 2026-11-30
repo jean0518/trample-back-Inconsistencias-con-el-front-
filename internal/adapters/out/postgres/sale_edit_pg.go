@@ -349,8 +349,9 @@ func updateOrderProductsTx(ctx context.Context, tx pgx.Tx, saleID int64, inputs 
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO sale_product_items (sale_id, product_id, title, quantity, price_cop)
-			SELECT $1, p.id, p.title, $3, CASE WHEN $4 > 0 THEN $4 ELSE p.price_cop END
+			INSERT INTO sale_product_items (sale_id, product_id, title, quantity, price_cop, presale)
+			SELECT $1, p.id, p.title, $3, CASE WHEN $4 > 0 THEN $4 ELSE p.price_cop END,
+			       p.sale_type = 'presale'
 			  FROM products p WHERE p.id = $2
 		`, saleID, *in.ProductID, in.Quantity, in.PriceCOP); err != nil {
 			return fmt.Errorf("agregar producto al pedido %d: %w", saleID, err)

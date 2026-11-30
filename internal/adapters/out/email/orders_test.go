@@ -236,3 +236,33 @@ func TestSinWhatsAppRemiteAlCorreo(t *testing.T) {
 		t.Error("sin WhatsApp el correo debe invitar a escribir al correo de contacto")
 	}
 }
+
+func TestRenderPreventaDisponible(t *testing.T) {
+	m, got := testMailer(testBrand)
+	s := sale.Sale{
+		ID: 77, TotalCOP: 450000, Fulfillment: sale.FulfillmentShipping,
+		Address: "Calle 1", City: "Cali", PaymentMethod: sale.PaymentBold,
+		ProductItems: []sale.ProductItem{
+			{Title: "Caja de sobres", Quantity: 1, PriceCOP: 450000, Presale: true, PresaleReady: true},
+		},
+	}
+	if err := m.SendPresaleAvailable(context.Background(), "a@b.co", "Ana", s); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"#77", "Caja de sobres", "Prepararemos el envío", "Calle 1"} {
+		if !strings.Contains(got.HTML, want) || !strings.Contains(got.Text, want) {
+			t.Errorf("falta %q en el correo de preventa disponible", want)
+		}
+	}
+	if !strings.HasPrefix(got.Subject, "Tu preventa ya está disponible") {
+		t.Errorf("asunto inesperado: %q", got.Subject)
+	}
+
+	s.Fulfillment = sale.FulfillmentPickup
+	if err := m.SendPresaleAvailable(context.Background(), "a@b.co", "Ana", s); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.HTML, "recogerlos en la tienda") || !strings.Contains(got.Text, "recogerlos en la tienda") {
+		t.Error("la recogida debe indicar que puede pasar por la tienda")
+	}
+}

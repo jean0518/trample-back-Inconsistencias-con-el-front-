@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"trample-back/internal/domain/catalog"
 	"trample-back/internal/domain/product"
+	"trample-back/internal/domain/sale"
 	"trample-back/internal/ports/out"
 )
 
@@ -20,11 +22,26 @@ type GameLookup interface {
 	GetByCode(ctx context.Context, code string) (catalog.Game, error)
 }
 
+// PresaleAvailabilityStore conecta la conversión de productos con los pedidos
+// que compraron esas preventas.
+type PresaleAvailabilityStore interface {
+	MarkPresaleItemsReady(ctx context.Context, productIDs []int64) ([]int64, error)
+	FindByID(ctx context.Context, id int64) (sale.Sale, error)
+}
+
+// PresaleAvailabilityNotifier avisa al comprador que su preventa ya está
+// disponible. PurchaseNotifier lo implementa.
+type PresaleAvailabilityNotifier interface {
+	PresaleAvailable(sale.Sale)
+}
+
 // ManageUseCase es la administración de productos que hace el admin desde el
 // panel: alta, edición, ocultar/publicar, borrar y gestionar las fotos.
 type ManageUseCase struct {
-	repo  out.ProductRepository
-	games GameLookup
+	repo       out.ProductRepository
+	games      GameLookup
+	presales   PresaleAvailabilityStore
+	presaleMsg PresaleAvailabilityNotifier
 }
 
 // NewManageUseCase construye el caso de uso. Sin WithGames no se comprueba la
@@ -37,6 +54,37 @@ func NewManageUseCase(repo out.ProductRepository) *ManageUseCase {
 func (uc *ManageUseCase) WithGames(games GameLookup) *ManageUseCase {
 	uc.games = games
 	return uc
+}
+
+// WithPresaleAvailability conecta la conversión de preventas con los pedidos.
+// Sin esto la conversión funciona igual, pero no se marcan las líneas como
+// listas ni se avisa a los compradores.
+func (uc *ManageUseCase) WithPresaleAvailability(store PresaleAvailabilityStore, notifier PresaleAvailabilityNotifier) *ManageUseCase {
+	uc.presales = store
+	uc.presaleMsg = notifier
+	return uc
+}
+
+// notifyPresaleReady marca las líneas que ya pueden despacharse y avisa a cada
+// comprador. Los errores se registran, pero no revierten la conversión: el
+// producto ya es venta general y el aviso puede reintentarse en otra pasada.
+func (uc *ManageUseCase) notifyPresaleReady(ctx context.Context, productIDs []int64) {
+	if uc.presales == nil || uc.presaleMsg == nil || len(productIDs) == 0 {
+		return
+	}
+	saleIDs, err := uc.presales.MarkPresaleItemsReady(ctx, productIDs)
+	if err != nil {
+		slog.Error("preventa: marcar pedidos disponibles", slog.Any("product_ids", productIDs), slog.Any("error", err))
+		return
+	}
+	for _, id := range saleIDs {
+		s, err := uc.presales.FindByID(ctx, id)
+		if err != nil {
+			slog.Error("preventa: cargar pedido para avisar", slog.Int64("sale_id", id), slog.Any("error", err))
+			continue
+		}
+		uc.presaleMsg.PresaleAvailable(s)
+	}
 }
 
 // validateGame comprueba que el juego exista cuando está configurado el
@@ -161,7 +209,12 @@ func (uc *ManageUseCase) Update(ctx context.Context, id int64, in product.Input)
 	if err := uc.validateGame(ctx, valid.Game); err != nil {
 		return product.Product{}, err
 	}
-	return uc.repo.Update(ctx, id, valid)
+	updated, err := uc.repo.Update(ctx, id, valid)
+	if err != nil {
+		return product.Product{}, err
+	}
+	uc.notifyPresaleReady(ctx, []int64{id})
+	return updated, nil
 }
 
 // BulkUpdate aplica estado, juego y/o categorías a los productos
@@ -207,7 +260,12 @@ func (uc *ManageUseCase) ConvertPresales(ctx context.Context, ids []int64) (int,
 	if len(ids) > 200 {
 		return 0, errors.New("selecciona máximo 200 productos a la vez")
 	}
-	return uc.repo.ConvertPresales(ctx, ids)
+	updated, err := uc.repo.ConvertPresales(ctx, ids)
+	if err != nil {
+		return 0, err
+	}
+	uc.notifyPresaleReady(ctx, ids)
+	return updated, nil
 }
 
 // SetStatus oculta o publica el producto.

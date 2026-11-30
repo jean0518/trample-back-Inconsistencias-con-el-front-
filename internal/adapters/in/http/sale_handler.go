@@ -89,6 +89,9 @@ type productItemResponse struct {
 	Title     string `json:"title"`
 	Quantity  int    `json:"quantity"`
 	PriceCOP  int64  `json:"price_cop"`
+	// Línea comprada como preventa y si ya está lista para enviar/recoger.
+	Presale      bool `json:"presale,omitempty"`
+	PresaleReady bool `json:"presale_ready,omitempty"`
 	// Primera imagen del producto; se omite si no tiene o se eliminó.
 	ImageURL string `json:"image_url,omitempty"`
 }
@@ -207,6 +210,7 @@ func newSaleResponse(s sale.Sale) saleResponse {
 	for _, it := range s.ProductItems {
 		productItems = append(productItems, productItemResponse{
 			ID: it.ID, ProductID: it.ProductID, Title: it.Title, Quantity: it.Quantity, PriceCOP: it.PriceCOP,
+			Presale: it.Presale, PresaleReady: it.PresaleReady,
 			ImageURL: it.ImageURL,
 		})
 	}

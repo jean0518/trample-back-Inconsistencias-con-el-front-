@@ -7,6 +7,7 @@ import (
 
 	"trample-back/internal/domain/catalog"
 	"trample-back/internal/domain/product"
+	"trample-back/internal/domain/sale"
 )
 
 // fakeRepo es un ProductRepository en memoria con el mismo tope de fotos que
@@ -334,5 +335,53 @@ func TestUpdateValidates(t *testing.T) {
 	got, err := uc.Update(context.Background(), p.ID, product.Input{Title: " Nuevo ", PriceCOP: 5000, Stock: 0})
 	if err != nil || got.Title != "Nuevo" || !got.SoldOut() {
 		t.Errorf("update: %+v %v", got, err)
+	}
+}
+
+type fakePresaleAvailability struct {
+	productIDs []int64
+	saleIDs    []int64
+	sales      map[int64]sale.Sale
+}
+
+func (f *fakePresaleAvailability) MarkPresaleItemsReady(_ context.Context, productIDs []int64) ([]int64, error) {
+	f.productIDs = productIDs
+	return f.saleIDs, nil
+}
+
+func (f *fakePresaleAvailability) FindByID(_ context.Context, id int64) (sale.Sale, error) {
+	return f.sales[id], nil
+}
+
+type fakePresaleNotifier struct {
+	sales []sale.Sale
+}
+
+func (f *fakePresaleNotifier) PresaleAvailable(s sale.Sale) {
+	f.sales = append(f.sales, s)
+}
+
+func TestConvertPresalesNotifiesAffectedBuyers(t *testing.T) {
+	repo := newFakeRepo()
+	repo.products[1] = &product.Product{ID: 1, SaleType: product.SaleTypePresale}
+	store := &fakePresaleAvailability{
+		saleIDs: []int64{7},
+		sales:   map[int64]sale.Sale{7: {ID: 7, UserID: "u1"}},
+	}
+	notifier := &fakePresaleNotifier{}
+	uc := NewManageUseCase(repo).WithPresaleAvailability(store, notifier)
+
+	updated, err := uc.ConvertPresales(context.Background(), []int64{1})
+	if err != nil {
+		t.Fatalf("convertir preventa: %v", err)
+	}
+	if updated != 1 {
+		t.Fatalf("actualizados = %d, quería 1", updated)
+	}
+	if len(store.productIDs) != 1 || store.productIDs[0] != 1 {
+		t.Fatalf("productos marcados = %v", store.productIDs)
+	}
+	if len(notifier.sales) != 1 || notifier.sales[0].ID != 7 {
+		t.Fatalf("avisos enviados = %+v", notifier.sales)
 	}
 }

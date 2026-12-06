@@ -40,12 +40,12 @@ func (r *DashboardRepository) SalesTotals(ctx context.Context, since, todayStart
 	var t dashboard.SalesTotals
 	err := r.db.QueryRow(ctx, `
 		SELECT
-			count(*) FILTER (WHERE created_at >= $2)::int AS orders_today,
-			count(*) FILTER (WHERE created_at >= $3)::int AS orders_last7,
-			count(*)::int                                    AS orders,
-			COALESCE(sum(total_cop), 0)::bigint              AS total_cop
+			count(*) FILTER (WHERE COALESCE(paid_at, created_at) >= $2)::int AS orders_today,
+			count(*) FILTER (WHERE COALESCE(paid_at, created_at) >= $3)::int AS orders_last7,
+			count(*)::int                                                       AS orders,
+			COALESCE(sum(total_cop), 0)::bigint                                 AS total_cop
 		FROM sales
-		WHERE created_at >= $1 AND status = 'paid'
+		WHERE COALESCE(paid_at, created_at) >= $1 AND status = 'paid'
 	`, since, todayStart, todayStart.AddDate(0, 0, -6)).Scan(
 		&t.OrdersToday, &t.OrdersLast7, &t.Orders, &t.TotalCOP,
 	)
@@ -60,13 +60,13 @@ func (r *DashboardRepository) SalesTotals(ctx context.Context, since, todayStart
 func (r *DashboardRepository) SalesSeries(ctx context.Context, since time.Time) ([]dashboard.DayCount, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT
-			to_char(date_trunc('day', created_at), 'YYYY-MM-DD')       AS day,
-			count(*)::int                                             AS orders,
-			COALESCE(sum(total_cop), 0)::bigint                       AS total_cop
+			to_char(date_trunc('day', COALESCE(paid_at, created_at)), 'YYYY-MM-DD') AS day,
+			count(*)::int                                                           AS orders,
+			COALESCE(sum(total_cop), 0)::bigint                                     AS total_cop
 		FROM sales
-		WHERE created_at >= $1 AND status = 'paid'
-		GROUP BY date_trunc('day', created_at)
-		ORDER BY date_trunc('day', created_at)
+		WHERE COALESCE(paid_at, created_at) >= $1 AND status = 'paid'
+		GROUP BY date_trunc('day', COALESCE(paid_at, created_at))
+		ORDER BY date_trunc('day', COALESCE(paid_at, created_at))
 	`, since)
 	if err != nil {
 		return nil, fmt.Errorf("consultar serie de ventas: %w", err)
@@ -135,10 +135,11 @@ func (r *DashboardRepository) RecentSales(ctx context.Context, limit int) ([]das
 // en vez de una por venta.
 func (r *DashboardRepository) BreakdownSales(ctx context.Context, from, to time.Time) ([]dashboard.BreakdownSale, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT id, status, total_cop, shipping_cop, payment_method, fulfillment, created_at
+		SELECT id, status, total_cop, shipping_cop, payment_method, fulfillment,
+		       COALESCE(paid_at, created_at) AS activity_at
 		FROM sales
-		WHERE created_at >= $1 AND created_at < $2
-		ORDER BY created_at, id
+		WHERE COALESCE(paid_at, created_at) >= $1 AND COALESCE(paid_at, created_at) < $2
+		ORDER BY COALESCE(paid_at, created_at), id
 	`, from, to)
 	if err != nil {
 		return nil, fmt.Errorf("consultar ventas del desglose: %w", err)
@@ -164,11 +165,11 @@ func (r *DashboardRepository) BreakdownSales(ctx context.Context, from, to time.
 	lines, err := r.db.Query(ctx, `
 		SELECT si.sale_id, false, si.card_id, NULL::bigint, si.card_name, si.language, si.quantity, si.price_cop
 		FROM sale_items si JOIN sales s ON s.id = si.sale_id
-		WHERE s.status = 'paid' AND s.created_at >= $1 AND s.created_at < $2
+		WHERE s.status = 'paid' AND COALESCE(s.paid_at, s.created_at) >= $1 AND COALESCE(s.paid_at, s.created_at) < $2
 		UNION ALL
 		SELECT sp.sale_id, true, 0, sp.product_id, sp.title, '', sp.quantity, sp.price_cop
 		FROM sale_product_items sp JOIN sales s ON s.id = sp.sale_id
-		WHERE s.status = 'paid' AND s.created_at >= $1 AND s.created_at < $2
+		WHERE s.status = 'paid' AND COALESCE(s.paid_at, s.created_at) >= $1 AND COALESCE(s.paid_at, s.created_at) < $2
 	`, from, to)
 	if err != nil {
 		return nil, fmt.Errorf("consultar líneas del desglose: %w", err)

@@ -979,14 +979,14 @@ func (r *SaleRepository) Stats(ctx context.Context, period string, since time.Ti
 
 	rows, err := r.db.Query(ctx, `
 		SELECT
-			to_char(date_trunc($1, created_at), 'YYYY-MM-DD') AS start,
+			to_char(date_trunc($1, COALESCE(paid_at, created_at)), 'YYYY-MM-DD') AS start,
 			count(*)::int AS orders,
 			COALESCE(sum(total_cop), 0)::bigint AS total_cop,
 			COALESCE(sum(total_usd), 0)::numeric AS total_usd
 		FROM sales
-		WHERE created_at >= $2 AND status = 'paid'
-		GROUP BY date_trunc($1, created_at)
-		ORDER BY date_trunc($1, created_at)
+		WHERE COALESCE(paid_at, created_at) >= $2 AND status = 'paid'
+		GROUP BY date_trunc($1, COALESCE(paid_at, created_at))
+		ORDER BY date_trunc($1, COALESCE(paid_at, created_at))
 	`, trunc, since)
 	if err != nil {
 		return nil, fmt.Errorf("agregar ventas: %w", err)

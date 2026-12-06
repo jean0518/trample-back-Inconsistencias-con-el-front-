@@ -23,6 +23,7 @@ type RegisterInput struct {
 	FirstName string
 	LastName  string
 	Email     string
+	Phone     string
 	Password  string
 }
 
@@ -30,11 +31,15 @@ func (uc *RegisterUseCase) Execute(ctx context.Context, in RegisterInput) (auth.
 	firstName := strings.TrimSpace(in.FirstName)
 	lastName := strings.TrimSpace(in.LastName)
 	email := strings.TrimSpace(in.Email)
+	phone := strings.TrimSpace(in.Phone)
 
 	if firstName == "" || lastName == "" {
 		return auth.User{}, ErrInvalidName
 	}
 	if err := validateEmail(email); err != nil {
+		return auth.User{}, err
+	}
+	if err := validatePhone(phone); err != nil {
 		return auth.User{}, err
 	}
 	if len(in.Password) < 6 {
@@ -54,6 +59,7 @@ func (uc *RegisterUseCase) Execute(ctx context.Context, in RegisterInput) (auth.
 		FirstName: firstName,
 		LastName:  lastName,
 		Email:     email,
+		Phone:     phone,
 		Password:  string(hash),
 		Role:      auth.RoleCustomer,
 	})

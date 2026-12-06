@@ -24,6 +24,10 @@ var ErrCreditPayment = errors.New("el abono no es válido para el saldo del cré
 // pedido y la tienda no tendría cómo contactarlo.
 var ErrEmailNotVerified = errors.New("verifica tu correo antes de comprar")
 
+// ErrPhoneRequired se devuelve cuando el cliente intenta comprar sin teléfono
+// registrado: lo necesitamos para coordinar entregas y recogidas.
+var ErrPhoneRequired = errors.New("registra tu número de teléfono antes de comprar")
+
 // ErrCancelAlreadyRequested se devuelve si el pedido ya tiene una solicitud de
 // cancelación pendiente.
 var ErrCancelAlreadyRequested = errors.New("ya solicitaste cancelar este pedido")

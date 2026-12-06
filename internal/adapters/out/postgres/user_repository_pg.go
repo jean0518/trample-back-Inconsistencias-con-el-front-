@@ -21,10 +21,10 @@ func NewUserRepository(db *pgxpool.Pool) *UserRepository {
 
 func (r *UserRepository) Create(ctx context.Context, user auth.User) (auth.User, error) {
 	err := r.db.QueryRow(ctx,
-		`INSERT INTO users (first_name, last_name, email, password_hash, role)
-		 VALUES ($1, $2, $3, $4, $5)
+		`INSERT INTO users (first_name, last_name, email, phone, password_hash, role)
+		 VALUES ($1, $2, $3, $4, $5, $6)
 		 RETURNING id`,
-		user.FirstName, user.LastName, user.Email, user.Password, user.Role,
+		user.FirstName, user.LastName, user.Email, user.Phone, user.Password, user.Role,
 	).Scan(&user.ID)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -37,7 +37,7 @@ func (r *UserRepository) Create(ctx context.Context, user auth.User) (auth.User,
 }
 
 const userSelect = `
-	SELECT u.id, u.first_name, u.last_name, u.email, u.password_hash,
+	SELECT u.id, u.first_name, u.last_name, u.email, COALESCE(u.phone, ''), u.password_hash,
 	       u.role,
 	       COALESCE((SELECT ARRAY_AGG(up.panel_code ORDER BY up.panel_code)
 	                 FROM user_panels up WHERE up.user_id = u.id), '{}'),
@@ -53,7 +53,7 @@ const userSelect = `
 func (r *UserRepository) findOne(ctx context.Context, where string, arg any) (auth.User, error) {
 	var u auth.User
 	err := r.db.QueryRow(ctx, userSelect+where, arg).Scan(
-		&u.ID, &u.FirstName, &u.LastName, &u.Email, &u.Password, &u.Role, &u.Permissions, &u.Status,
+		&u.ID, &u.FirstName, &u.LastName, &u.Email, &u.Phone, &u.Password, &u.Role, &u.Permissions, &u.Status,
 		&u.EmailVerified, &u.EmailVerifyToken, &u.EmailVerifyExpiresAt, &u.PasswordResetExpiresAt, &u.IsDirectAdmin,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -64,6 +64,19 @@ func (r *UserRepository) findOne(ctx context.Context, where string, arg any) (au
 
 func (r *UserRepository) FindByEmail(ctx context.Context, email string) (auth.User, error) {
 	return r.findOne(ctx, ` WHERE u.email = $1`, email)
+}
+
+// UpdatePhone guarda el teléfono de contacto del cliente.
+func (r *UserRepository) UpdatePhone(ctx context.Context, id, phone string) error {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE users SET phone = $1, updated_at = now() WHERE id = $2`, phone, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return auth.ErrUserNotFound
+	}
+	return nil
 }
 
 func (r *UserRepository) FindByID(ctx context.Context, id string) (auth.User, error) {

@@ -108,6 +108,13 @@ func (uc *CreateCheckoutUseCase) Execute(ctx context.Context, input sale.Confirm
 	if err := requireVerifiedEmail(ctx, uc.users, input); err != nil {
 		return CreateCheckoutResult{}, err
 	}
+	phone, err := requirePhone(ctx, uc.users, input)
+	if err != nil {
+		return CreateCheckoutResult{}, err
+	}
+	if strings.TrimSpace(input.Phone) == "" {
+		input.Phone = phone
+	}
 
 	cart, err := priceCart(ctx, uc.reservations, uc.products, input.UserID, ids, productIDs, input.Fulfillment)
 	if err != nil {

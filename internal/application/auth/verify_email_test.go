@@ -49,6 +49,13 @@ func (f *fakeUsers) MarkEmailVerified(_ context.Context, id string) error {
 	u.EmailVerified, u.EmailVerifyToken, u.EmailVerifyExpiresAt = true, "", time.Time{}
 	return nil
 }
+func (f *fakeUsers) UpdatePhone(_ context.Context, id, phone string) error {
+	if u, ok := f.users[id]; ok {
+		u.Phone = phone
+		return nil
+	}
+	return auth.ErrUserNotFound
+}
 
 type sentMail struct{ to, name, url string }
 
@@ -78,7 +85,7 @@ func TestRegistroEnviaCorreoDeVerificacion(t *testing.T) {
 	uc, users, mailer, _ := newVerifier(t)
 	reg := NewRegisterUseCase(users, uc)
 
-	user, err := reg.Execute(context.Background(), RegisterInput{FirstName: "Ana", LastName: "P", Email: "ana@x.co", Password: "secreto1"})
+	user, err := reg.Execute(context.Background(), RegisterInput{FirstName: "Ana", LastName: "P", Email: "ana@x.co", Phone: "3001234567", Password: "secreto1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +102,7 @@ func TestRegistroNoFallaSiElCorreoFalla(t *testing.T) {
 	uc, users, mailer, _ := newVerifier(t)
 	mailer.err = errors.New("resend caído")
 	reg := NewRegisterUseCase(users, uc)
-	if _, err := reg.Execute(context.Background(), RegisterInput{FirstName: "Ana", LastName: "P", Email: "ana@x.co", Password: "secreto1"}); err != nil {
+	if _, err := reg.Execute(context.Background(), RegisterInput{FirstName: "Ana", LastName: "P", Email: "ana@x.co", Phone: "3001234567", Password: "secreto1"}); err != nil {
 		t.Fatalf("el registro no debe depender del correo: %v", err)
 	}
 }

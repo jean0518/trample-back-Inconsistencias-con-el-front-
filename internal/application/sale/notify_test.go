@@ -15,7 +15,7 @@ import (
 type fakeUsers struct{}
 
 func (fakeUsers) FindByID(_ context.Context, id string) (auth.User, error) {
-	return auth.User{ID: id, Email: "ana@example.com", FirstName: "Ana", EmailVerified: true}, nil
+	return auth.User{ID: id, Email: "ana@example.com", Phone: "3001234567", FirstName: "Ana", EmailVerified: true}, nil
 }
 
 // fakeAdmins devuelve una lista fija de correos de administradores.

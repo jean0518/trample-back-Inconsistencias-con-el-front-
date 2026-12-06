@@ -16,4 +16,6 @@ type UserRepository interface {
 	SetEmailVerifyToken(ctx context.Context, id, token string, expiresAt time.Time) error
 	// MarkEmailVerified marca el correo como verificado y borra el token.
 	MarkEmailVerified(ctx context.Context, id string) error
+	// UpdatePhone guarda el teléfono de contacto del cliente.
+	UpdatePhone(ctx context.Context, id, phone string) error
 }

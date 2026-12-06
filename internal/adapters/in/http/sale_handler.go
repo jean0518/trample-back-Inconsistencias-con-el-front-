@@ -415,6 +415,8 @@ func (h *SaleHandler) CreateCheckout(w http.ResponseWriter, r *http.Request) {
 // respondSaleError traduce los errores del dominio de ventas a respuestas HTTP.
 func respondSaleError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, sale.ErrPhoneRequired):
+		JSON(w, http.StatusForbidden, map[string]string{"error": err.Error(), "code": "phone_required"})
 	case errors.Is(err, sale.ErrEmailNotVerified):
 		// El código estable deja al frontend mostrar "verifica tu correo" con el
 		// botón de reenviar, sin depender del texto.

@@ -341,3 +341,44 @@ func TestSearch_ValidaYAcotaLosFiltros(t *testing.T) {
 		t.Errorf("filtro de conteos = %+v", sales.lastFilter)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Teléfono registrado para comprar
+// ---------------------------------------------------------------------------
+
+type noPhoneUsers struct{}
+
+func (noPhoneUsers) FindByID(_ context.Context, id string) (auth.User, error) {
+	return auth.User{ID: id, Email: "ana@example.com", EmailVerified: true}, nil
+}
+
+func TestCheckout_ExigeTelefonoRegistrado(t *testing.T) {
+	uc, _, sales, _ := newCheckoutFixture()
+	uc.WithEmailVerification(noPhoneUsers{})
+
+	if _, err := uc.Execute(context.Background(), onlineInput(), []int64{1, 2}); !errors.Is(err, sale.ErrPhoneRequired) {
+		t.Fatalf("err = %v, se esperaba ErrPhoneRequired", err)
+	}
+	if len(sales.checkouts) != 0 {
+		t.Error("se abrió un checkout sin teléfono")
+	}
+}
+
+func TestRecogida_ExigeTelefonoSalvoAlStaff(t *testing.T) {
+	uc, _, sales := newConfirm()
+	uc.WithEmailVerification(noPhoneUsers{})
+
+	if _, err := uc.Execute(context.Background(), storeInput(), []int64{1, 2}); !errors.Is(err, sale.ErrPhoneRequired) {
+		t.Fatalf("err = %v, se esperaba ErrPhoneRequired", err)
+	}
+	if len(sales.sales) != 0 {
+		t.Fatal("se apartó un pedido sin teléfono")
+	}
+
+	staff := storeInput()
+	staff.IsAdmin = true
+	staff.PaymentMethod = sale.PaymentCash
+	if _, err := uc.Execute(context.Background(), staff, []int64{1, 2}); err != nil {
+		t.Fatalf("venta del staff: %v", err)
+	}
+}

@@ -114,6 +114,7 @@ func NewRouter(h Handlers) http.Handler {
 		r.Post("/reset-password", h.Auth.ResetPassword)
 		r.With(h.AuthMiddleware.RequireAuth).Post("/resend-verification", h.Auth.ResendVerification)
 		r.With(h.AuthMiddleware.RequireAuth).Get("/me", h.Auth.Me)
+		r.With(h.AuthMiddleware.RequireAuth).Put("/phone", h.Auth.UpdatePhone)
 	})
 
 	// Scrydex — consultas en vivo a la API externa (staff con panel inventario)

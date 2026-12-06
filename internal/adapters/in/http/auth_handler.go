@@ -15,6 +15,7 @@ type AuthHandler struct {
 	login         *appAuth.LoginUseCase
 	verifyEmail   *appAuth.VerifyEmailUseCase
 	passwordReset *appAuth.PasswordResetUseCase
+	updatePhone   *appAuth.UpdatePhoneUseCase
 	secureCookie  bool
 }
 
@@ -23,6 +24,7 @@ type authUserResponse struct {
 	FirstName   string   `json:"first_name"`
 	LastName    string   `json:"last_name"`
 	Email       string   `json:"email"`
+	Phone       string   `json:"phone"`
 	Role        string   `json:"role"`
 	Permissions []string `json:"permissions"`
 	// EmailVerified es false hasta que el cliente abre el enlace del correo.
@@ -42,6 +44,7 @@ func newAuthUserResponse(u auth.User) authUserResponse {
 		FirstName:     u.FirstName,
 		LastName:      u.LastName,
 		Email:         u.Email,
+		Phone:         u.Phone,
 		Role:          u.Role,
 		Permissions:   perms,
 		EmailVerified: u.EmailVerified,
@@ -49,8 +52,8 @@ func newAuthUserResponse(u auth.User) authUserResponse {
 	}
 }
 
-func NewAuthHandler(register *appAuth.RegisterUseCase, login *appAuth.LoginUseCase, verifyEmail *appAuth.VerifyEmailUseCase, passwordReset *appAuth.PasswordResetUseCase, secureCookie bool) *AuthHandler {
-	return &AuthHandler{register: register, login: login, verifyEmail: verifyEmail, passwordReset: passwordReset, secureCookie: secureCookie}
+func NewAuthHandler(register *appAuth.RegisterUseCase, login *appAuth.LoginUseCase, verifyEmail *appAuth.VerifyEmailUseCase, passwordReset *appAuth.PasswordResetUseCase, updatePhone *appAuth.UpdatePhoneUseCase, secureCookie bool) *AuthHandler {
+	return &AuthHandler{register: register, login: login, verifyEmail: verifyEmail, passwordReset: passwordReset, updatePhone: updatePhone, secureCookie: secureCookie}
 }
 
 func (h *AuthHandler) setAuthCookie(w http.ResponseWriter, token string) {
@@ -80,6 +83,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		FirstName string `json:"first_name"`
 		LastName  string `json:"last_name"`
 		Email     string `json:"email"`
+		Phone     string `json:"phone"`
 		Password  string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -91,6 +95,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		FirstName: body.FirstName,
 		LastName:  body.LastName,
 		Email:     body.Email,
+		Phone:     body.Phone,
 		Password:  body.Password,
 	})
 	if err != nil {
@@ -99,7 +104,8 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 			JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		case errors.Is(err, appAuth.ErrPasswordTooShort),
 			errors.Is(err, appAuth.ErrInvalidEmail),
-			errors.Is(err, appAuth.ErrInvalidName):
+			errors.Is(err, appAuth.ErrInvalidName),
+			errors.Is(err, appAuth.ErrInvalidPhone):
 			JSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		default:
 			JSON(w, http.StatusInternalServerError, map[string]string{"error": "error interno del servidor"})
@@ -157,10 +163,11 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	if perms == nil {
 		perms = []string{}
 	}
-	// El JWT no sabe si el correo se verificó después de emitirse: se lee de la BD.
-	verified := false
+	// El JWT no sabe si el correo se verificó o si el teléfono cambió después
+	// de emitirse: ambos se leen de la BD.
 	if u, err := h.login.CurrentUser(r.Context(), authUser.ID); err == nil {
-		verified = u.EmailVerified
+		JSON(w, http.StatusOK, newAuthUserResponse(u))
+		return
 	}
 	JSON(w, http.StatusOK, authUserResponse{
 		ID:            authUser.ID,
@@ -169,9 +176,35 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 		Email:         authUser.Email,
 		Role:          authUser.Role,
 		Permissions:   perms,
-		EmailVerified: verified,
+		EmailVerified: false,
 		IsDirectAdmin: authUser.IsDirectAdmin,
 	})
+}
+
+// UpdatePhone registra el teléfono de contacto del cliente autenticado.
+func (h *AuthHandler) UpdatePhone(w http.ResponseWriter, r *http.Request) {
+	authUser, ok := AuthFromContext(r.Context())
+	if !ok {
+		Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body struct {
+		Phone string `json:"phone"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		Error(w, http.StatusBadRequest, "body JSON inválido")
+		return
+	}
+	user, err := h.updatePhone.Execute(r.Context(), authUser.ID, body.Phone)
+	if err != nil {
+		if errors.Is(err, appAuth.ErrInvalidPhone) {
+			Error(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		Error(w, http.StatusInternalServerError, "error interno del servidor")
+		return
+	}
+	JSON(w, http.StatusOK, newAuthUserResponse(user))
 }
 
 // VerifyEmail confirma el correo con el token del enlace (`?token=`). Es público:

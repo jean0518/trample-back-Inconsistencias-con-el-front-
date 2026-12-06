@@ -139,6 +139,13 @@ func (uc *ConfirmSaleUseCase) Execute(ctx context.Context, input sale.ConfirmInp
 	if err := requireVerifiedEmail(ctx, uc.users, input); err != nil {
 		return ConfirmResult{}, err
 	}
+	phone, err := requirePhone(ctx, uc.users, input)
+	if err != nil {
+		return ConfirmResult{}, err
+	}
+	if strings.TrimSpace(input.Phone) == "" {
+		input.Phone = phone
+	}
 
 	cart, err := priceCart(ctx, uc.reservations, uc.products, input.UserID, ids, input.ProductReservationIDs, input.Fulfillment)
 	if err != nil {
@@ -204,6 +211,23 @@ func requireVerifiedEmail(ctx context.Context, users userFinder, input sale.Conf
 		return sale.ErrEmailNotVerified
 	}
 	return nil
+}
+
+// requirePhone exige un teléfono registrado al cliente (el staff queda exento).
+// Devuelve el teléfono del perfil para usarlo como snapshot del pedido.
+func requirePhone(ctx context.Context, users userFinder, input sale.ConfirmInput) (string, error) {
+	if users == nil || input.IsAdmin {
+		return "", nil
+	}
+	u, err := users.FindByID(ctx, input.UserID)
+	if err != nil {
+		return "", err
+	}
+	phone := strings.TrimSpace(u.Phone)
+	if phone == "" {
+		return "", sale.ErrPhoneRequired
+	}
+	return phone, nil
 }
 
 // validateFulfillment comprueba la forma de entrega y, si es a domicilio, que

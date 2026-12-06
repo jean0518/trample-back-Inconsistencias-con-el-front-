@@ -229,7 +229,8 @@ func nullableIDs(ids []int64) any {
 // saleSelect lee la venta (alias s) con el nombre y correo del comprador (alias
 // u). Quien la use debe calificar las columnas con s. en sus filtros.
 const saleSelect = `
-	SELECT s.id, s.user_id, s.total_cop, s.total_usd, s.shipping_cop, s.shipping_usd, s.fulfillment, s.address, s.city, s.phone,
+	SELECT s.id, s.user_id, s.total_cop, s.total_usd, s.shipping_cop, s.shipping_usd, s.fulfillment, s.address, s.city,
+	       COALESCE(NULLIF(BTRIM(s.phone), ''), COALESCE(u.phone, '')),
 	       s.payment_method, s.status, s.created_at,
 	       COALESCE(s.payment_reference, ''), COALESCE(s.bold_payment_id, ''), COALESCE(s.paid_at, to_timestamp(0)),
 	       s.requires_review, s.reservation_ids, COALESCE(s.pickup_deadline, to_timestamp(0)),

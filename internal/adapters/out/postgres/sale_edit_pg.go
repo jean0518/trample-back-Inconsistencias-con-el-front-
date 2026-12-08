@@ -247,9 +247,21 @@ func updateOrderCardsTx(ctx context.Context, tx pgx.Tx, saleID int64, inputs []s
 					return fmt.Errorf("cambiar propietario de la línea %d: %w", in.ID, err)
 				}
 				if old.listingID != nil {
+					// La tabla tiene UNIQUE (variant_id, owner_id, language). Si el
+					// nuevo propietario ya tiene una ficha de la misma carta e
+					// idioma, no se mueve el stock para no violar la restricción.
+					// La venta igual queda atribuida al nuevo propietario.
 					if _, err := tx.Exec(ctx, `
-						UPDATE inventory_listings SET owner_id = $2, updated_at = now()
-						 WHERE id = $1
+						UPDATE inventory_listings il
+						   SET owner_id = $2, updated_at = now()
+						 WHERE il.id = $1
+						   AND NOT EXISTS (
+						       SELECT 1 FROM inventory_listings other
+						        WHERE other.id <> il.id
+						          AND other.variant_id = il.variant_id
+						          AND other.language = il.language
+						          AND other.owner_id = $2
+						   )
 					`, *old.listingID, in.OwnerID); err != nil {
 						return fmt.Errorf("cambiar propietario del listing %d: %w", *old.listingID, err)
 					}

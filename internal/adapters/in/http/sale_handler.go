@@ -1015,6 +1015,7 @@ type updateOrderItemRequest struct {
 	Quantity  int     `json:"quantity"`
 	PriceCOP  int64   `json:"price_cop"`
 	PriceUSD  float64 `json:"price_usd"`
+	OwnerID   int64   `json:"owner_id"`
 }
 
 type updateOrderProductRequest struct {
@@ -1072,7 +1073,7 @@ func (h *SaleHandler) UpdateOrder(w http.ResponseWriter, r *http.Request) {
 		for _, it := range *body.Items {
 			in.Items = append(in.Items, sale.OrderItemInput{
 				ID: it.ID, ListingID: it.ListingID, Quantity: it.Quantity,
-				PriceCOP: it.PriceCOP, PriceUSD: it.PriceUSD,
+				PriceCOP: it.PriceCOP, PriceUSD: it.PriceUSD, OwnerID: it.OwnerID,
 			})
 		}
 	}

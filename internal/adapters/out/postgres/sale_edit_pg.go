@@ -15,6 +15,7 @@ type orderCardLine struct {
 	id        int64
 	listingID *int64
 	quantity  int
+	ownerID   *int64
 }
 
 type orderProductLine struct {
@@ -178,7 +179,7 @@ func validateOrderTransition(current, target string) error {
 
 func updateOrderCardsTx(ctx context.Context, tx pgx.Tx, saleID int64, inputs []sale.OrderItemInput) error {
 	rows, err := tx.Query(ctx, `
-		SELECT id, listing_id, quantity FROM sale_items WHERE sale_id = $1 FOR UPDATE
+		SELECT id, listing_id, quantity, owner_id FROM sale_items WHERE sale_id = $1 FOR UPDATE
 	`, saleID)
 	if err != nil {
 		return fmt.Errorf("leer cartas del pedido %d: %w", saleID, err)
@@ -186,7 +187,7 @@ func updateOrderCardsTx(ctx context.Context, tx pgx.Tx, saleID int64, inputs []s
 	existing := map[int64]orderCardLine{}
 	for rows.Next() {
 		var l orderCardLine
-		if err := rows.Scan(&l.id, &l.listingID, &l.quantity); err != nil {
+		if err := rows.Scan(&l.id, &l.listingID, &l.quantity, &l.ownerID); err != nil {
 			rows.Close()
 			return err
 		}
@@ -228,6 +229,30 @@ func updateOrderCardsTx(ctx context.Context, tx pgx.Tx, saleID int64, inputs []s
 			} else if delta < 0 {
 				if err := restoreListingStockTx(ctx, tx, old.listingID, -delta); err != nil {
 					return err
+				}
+			}
+			if in.OwnerID > 0 {
+				var ownerName string
+				err := tx.QueryRow(ctx, `SELECT name FROM owners WHERE id = $1`, in.OwnerID).Scan(&ownerName)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return sale.ErrInvalidInput
+				}
+				if err != nil {
+					return fmt.Errorf("buscar propietario %d: %w", in.OwnerID, err)
+				}
+				if _, err := tx.Exec(ctx, `
+					UPDATE sale_items SET owner_id = $2, owner_name = $3
+					 WHERE id = $1 AND sale_id = $4
+				`, in.ID, in.OwnerID, ownerName, saleID); err != nil {
+					return fmt.Errorf("cambiar propietario de la línea %d: %w", in.ID, err)
+				}
+				if old.listingID != nil {
+					if _, err := tx.Exec(ctx, `
+						UPDATE inventory_listings SET owner_id = $2, updated_at = now()
+						 WHERE id = $1
+					`, *old.listingID, in.OwnerID); err != nil {
+						return fmt.Errorf("cambiar propietario del listing %d: %w", *old.listingID, err)
+					}
 				}
 			}
 			if _, err := tx.Exec(ctx, `

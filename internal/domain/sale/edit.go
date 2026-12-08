@@ -9,6 +9,9 @@ type OrderItemInput struct {
 	Quantity  int
 	PriceCOP  int64
 	PriceUSD  float64
+	// OwnerID > 0 reasigna la carta vendida (y su ficha de inventario) a otro
+	// propietario. 0 conserva el propietario actual.
+	OwnerID int64
 }
 
 // OrderProductInput es una línea de producto sellado en la edición de un pedido.

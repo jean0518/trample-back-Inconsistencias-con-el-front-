@@ -26,11 +26,14 @@ func NewOwnerHandler(
 }
 
 type ownerResponse struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Phone     string `json:"phone"`
-	Email     string `json:"email"`
-	IsDefault bool   `json:"is_default"`
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Phone      string `json:"phone"`
+	Email      string `json:"email"`
+	IsDefault  bool   `json:"is_default"`
+	SoldOrders int    `json:"sold_orders"`
+	SoldUnits  int    `json:"sold_units"`
+	SoldTotal  int64  `json:"sold_total_cop"`
 }
 
 type createOwnerRequest struct {
@@ -47,7 +50,10 @@ type updateOwnerRequest struct {
 }
 
 func newOwnerResponse(o owner.Owner) ownerResponse {
-	return ownerResponse{ID: o.ID, Name: o.Name, Phone: o.Phone, Email: o.Email, IsDefault: o.IsDefault}
+	return ownerResponse{
+		ID: o.ID, Name: o.Name, Phone: o.Phone, Email: o.Email, IsDefault: o.IsDefault,
+		SoldOrders: o.SoldOrders, SoldUnits: o.SoldUnits, SoldTotal: o.SoldTotal,
+	}
 }
 
 // List devuelve todos los propietarios.

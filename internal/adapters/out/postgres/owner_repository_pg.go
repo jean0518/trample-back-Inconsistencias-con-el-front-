@@ -52,9 +52,18 @@ func (r *OwnerRepository) Update(ctx context.Context, id int64, input owner.Upda
 
 func (r *OwnerRepository) ListAll(ctx context.Context) ([]owner.Owner, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT id, name, phone, email, is_default
-		FROM owners
-		ORDER BY is_default DESC, name ASC
+		SELECT o.id, o.name, o.phone, o.email, o.is_default,
+		       COALESCE(s.orders, 0), COALESCE(s.units, 0), COALESCE(s.total_cop, 0)
+		FROM owners o
+		LEFT JOIN LATERAL (
+			SELECT count(DISTINCT sa.id)::int AS orders,
+			       COALESCE(sum(si.quantity), 0)::int AS units,
+			       COALESCE(sum(si.quantity * si.price_cop), 0)::bigint AS total_cop
+			FROM sale_items si
+			JOIN sales sa ON sa.id = si.sale_id
+			WHERE si.owner_id = o.id AND sa.status = 'paid'
+		) s ON true
+		ORDER BY o.is_default DESC, o.name ASC
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("listar owners: %w", err)
@@ -64,7 +73,8 @@ func (r *OwnerRepository) ListAll(ctx context.Context) ([]owner.Owner, error) {
 	var owners []owner.Owner
 	for rows.Next() {
 		var o owner.Owner
-		if err := rows.Scan(&o.ID, &o.Name, &o.Phone, &o.Email, &o.IsDefault); err != nil {
+		if err := rows.Scan(&o.ID, &o.Name, &o.Phone, &o.Email, &o.IsDefault,
+			&o.SoldOrders, &o.SoldUnits, &o.SoldTotal); err != nil {
 			return nil, fmt.Errorf("escanear owner: %w", err)
 		}
 		owners = append(owners, o)
